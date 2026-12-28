@@ -43,7 +43,7 @@ It uses the same cache keys and S3 object keys as the action. See
 
 ## How do I delete old caches?
 
-The action never deletes caches. Add a lifecycle rule to the bucket, or run the
+The action does not expire caches. Add a lifecycle rule to the bucket, or run the
 `xSAVIKx/cloud-cache-action/prune@v1` sub-action on a schedule. Start the prune with
 `dry-run: true`. See [Pruning Caches](./pruning.md).
 
@@ -76,7 +76,8 @@ then has no credentials and cannot connect. Do not restore a cache with a write 
 
 Set `explain: true` on the restore, or run the `xSAVIKx/cloud-cache-action/inspect@v1`
 sub-action. Both list each object that the lookup checked, and why the restore did not use it.
-See [Inspecting Lookups](./inspecting.md).
+See [Inspecting Lookups](./inspecting.md). For a warning or an error in the log, see
+[Troubleshooting](./troubleshooting.md).
 
 ## How do I make transfers faster?
 

@@ -27,6 +27,8 @@ export interface CiContext {
   eventName?: string;
   workspace: string;
   homeDir: string;
+  /** The directory for temporary archives. GitHub uses RUNNER_TEMP, which the runner empties. */
+  tempDir: string;
   runnerOs: RunnerOs;
   /** Extra labels for metrics, set by the CI adapter. */
   labels?: Record<string, string | number>;
@@ -37,7 +39,11 @@ export interface CiContext {
 export interface CiLogger {
   debug(message: string): void;
   info(message: string): void;
-  warning(message: string): void;
+  /**
+   * `title` names the step that warned, for example `Cloud cache restore`. GitHub shows it as
+   * the annotation title. A host without annotations ignores it.
+   */
+  warning(message: string, title?: string): void;
   error(message: string): void;
   startGroup(title: string): void;
   endGroup(): void;

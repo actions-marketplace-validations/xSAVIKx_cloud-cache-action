@@ -90,6 +90,10 @@ Save the credentials in your repository or organization secrets:
 
 ## Workflow example
 
+The general examples in these docs use the secret names `S3_ACCESS_KEY` and `S3_SECRET_KEY`.
+This page uses `GARAGE_ACCESS_KEY` and `GARAGE_SECRET_KEY` for the same two values. The secret
+names in your repository and the secret names in your workflow must be the same.
+
 ```yaml
 - name: Cache dependencies using self-hosted Garage
   uses: xSAVIKx/cloud-cache-action@v1
@@ -99,7 +103,7 @@ Save the credentials in your repository or organization secrets:
     provider: garage
     access-key: ${{ secrets.GARAGE_ACCESS_KEY }}
     secret-key: ${{ secrets.GARAGE_SECRET_KEY }}
-    key: ${{ runner.os }}-build-${{ hashFiles('**/lock') }}
+    key: ${{ runner.os }}-build-${{ hashFiles('**/package-lock.json') }}
     path: build/
 ```
 
@@ -142,4 +146,4 @@ docker exec -ti cloud-cache-garage /garage bucket allow ci-cache --read --write 
 - **Checksums**: for this provider, the action sends request checksums only when S3 requires them, because many S3-compatible services reject the CRC checksums recent AWS SDKs send by default. Nothing to configure.
 - **Concurrent saves**: Garage does not support conditional writes, so two saves of one key are last-writer-wins. See [Safe Concurrent Saves](../guide/storage.md#safe-concurrent-saves).
 - **Object tags**: Garage implements no tagging API. It accepts tags on upload, but you cannot read them back. See [Object Metadata and Tags](../guide/storage.md#object-metadata-and-tags).
-- **Expiry**: the action never deletes caches. Add a lifecycle rule that expires objects after 30–60 days so old caches do not accumulate.
+- **Expiry**: the action does not expire caches. Add a lifecycle rule that expires objects after 30–60 days so old caches do not accumulate.

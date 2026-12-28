@@ -14,6 +14,8 @@ const mockSetFailed = jest.fn<(message: string) => void>(() => {
   process.exitCode = 1;
 });
 const mockWarning = jest.fn<(message: string) => void>();
+// The annotation title of each warning. mockWarning gets the message alone.
+const mockWarningTitle = jest.fn<(title: string | undefined) => void>();
 const mockInfo = jest.fn<(message: string) => void>();
 const mockSetOutput = jest.fn<(name: string, value: string) => void>((name, value) => {
   outputs.set(name, value);
@@ -32,7 +34,7 @@ const mockSaveToS3 =
       tier: S3Tier,
       primaryKey: string,
       patterns: readonly string[],
-      chunkSize?: number
+      options?: { rejected?: { objectKey: string; etag: string } }
     ) => Promise<SaveOutcome>
   >();
 const mockExistsInGitHub =
@@ -52,7 +54,10 @@ jest.unstable_mockModule('@actions/core', () => ({
   setOutput: mockSetOutput,
   setFailed: mockSetFailed,
   info: mockInfo,
-  warning: mockWarning,
+  warning: (message: string, properties?: { title?: string }) => {
+    mockWarning(message);
+    mockWarningTitle(properties?.title);
+  },
   debug: jest.fn(),
   saveState: jest.fn(),
   getState: () => '',
@@ -79,6 +84,7 @@ jest.unstable_mockModule('../../../src/core/metrics', () => ({
 }));
 
 const { runSave, runSaveOnly, saveImpl } = await import('../../../src/core/saveImpl');
+const { GitHubCacheUnavailableError } = await import('../../../src/core/cacheMode');
 
 const tier = {
   storage: { providerConfig: { provider: 'seaweedfs', region: 'eu-west-1' } },
@@ -94,6 +100,13 @@ const githubSkipped: SaveOutcome = {
 const failure = (message: string): SaveOutcome => ({ kind: 'error', error: new Error(message) });
 
 describe('saveImpl', () => {
+  // Each warning of the step, in each test, has the annotation title of the step.
+  afterEach(() => {
+    expect(mockWarningTitle.mock.calls).toEqual(
+      mockWarning.mock.calls.map(() => ['Cloud cache save'])
+    );
+  });
+
   let state: MemoryState;
 
   beforeEach(() => {
@@ -181,6 +194,49 @@ describe('saveImpl', () => {
       );
     });
 
+    it('warns and emits error metrics when S3 fails and the GitHub fallback also fails', async () => {
+      inputs.set(Inputs.UseFallback, 'true');
+      mockSaveToS3.mockResolvedValue(failure('SlowDown'));
+      mockSaveToGitHub.mockResolvedValue(failure('cache service unavailable'));
+      await saveImpl(state);
+
+      expect(mockWarning).toHaveBeenCalledTimes(2);
+      expect(mockWarning).toHaveBeenCalledWith('Failed to save cache to S3: SlowDown');
+      expect(mockWarning).toHaveBeenCalledWith(
+        'Failed to save cache to GitHub Actions Cache: cache service unavailable'
+      );
+      expect(outputs.get('cache-saved-sources')).toBe('none');
+      expect(mockSetFailed).not.toHaveBeenCalled();
+      expect(mockEmitMetrics).toHaveBeenCalledTimes(1);
+      expect(mockEmitMetrics.mock.calls[0][0]).toEqual(
+        expect.objectContaining({
+          step: 'save',
+          outcome: 'error',
+          savedTo: [],
+          extra: { error: 'cache service unavailable' },
+        })
+      );
+    });
+
+    it('warns and skips when no paths are available', async () => {
+      inputs.delete(Inputs.Path);
+      await saveImpl(state);
+
+      expect(mockWarning).toHaveBeenCalledWith(
+        'No paths specified to cache. Set path, or set preset. Skipping save.'
+      );
+      expect(mockSaveToS3).not.toHaveBeenCalled();
+      expect(mockEmitMetrics).toHaveBeenCalledTimes(1);
+      expect(mockEmitMetrics.mock.calls[0][0]).toEqual(
+        expect.objectContaining({
+          step: 'save',
+          outcome: 'skipped',
+          savedTo: [],
+          extra: { reason: 'no paths' },
+        })
+      );
+    });
+
     it('emits error metrics when a non-strict dual-cache save saved to neither tier', async () => {
       inputs.set(Inputs.DualCache, 'true');
       mockSaveToS3.mockResolvedValue(failure('AccessDenied'));
@@ -244,7 +300,9 @@ describe('saveImpl', () => {
   describe('pure S3 mode', () => {
     it('saves to S3 and reports the object', async () => {
       await expect(saveImpl(state)).resolves.toBe(2048);
-      expect(mockSaveToS3).toHaveBeenCalledWith(tier, 'Linux-npm-abc', ['~/.npm']);
+      expect(mockSaveToS3).toHaveBeenCalledWith(tier, 'Linux-npm-abc', ['~/.npm'], {
+        rejected: undefined,
+      });
       expect(Object.fromEntries(outputs)).toEqual({
         'cache-storage-provider': 'seaweedfs',
         'cache-s3-key': s3Info.objectKey,
@@ -274,11 +332,12 @@ describe('saveImpl', () => {
       );
     });
 
-    it('builds the S3 tier with the compression method the restore step used', async () => {
+    it('builds the S3 tier with the compression method the restore step used, as an uploading step', async () => {
       state.setState(State.CacheCompression, 'gzip');
       await saveImpl(state);
       expect(mockBuildS3Tier).toHaveBeenCalledWith(expect.anything(), process.env, {
         compression: 'gzip',
+        uploads: true,
       });
     });
 
@@ -299,6 +358,57 @@ describe('saveImpl', () => {
       await saveImpl(state);
       expect(mockSaveToS3).toHaveBeenCalled();
       expect(outputs.get('cache-saved-sources')).toBe('s3');
+    });
+
+    it('passes the outcome and the exact hit to the summary', async () => {
+      state.setState(State.CacheS3ExactHit, 'true');
+      await saveImpl(state);
+      expect(mockWriteSaveSummary).toHaveBeenCalledWith(
+        expect.objectContaining({ outcome: 'exists', exactHit: true, errors: [] })
+      );
+    });
+
+    it('passes an existing object to the summary as exists without an exact hit', async () => {
+      mockSaveToS3.mockResolvedValue({ kind: 'exists', s3: s3Info });
+      await saveImpl(state);
+      expect(mockWriteSaveSummary).toHaveBeenCalledWith(
+        expect.objectContaining({ outcome: 'exists', exactHit: false })
+      );
+    });
+
+    it('passes the skip reason to the summary when no paths matched', async () => {
+      mockSaveToS3.mockResolvedValue({ kind: 'skipped', reason: 'no paths matched' });
+      await saveImpl(state);
+      expect(mockWriteSaveSummary).toHaveBeenCalledWith(
+        expect.objectContaining({ outcome: 'skipped', skipReason: 'no paths matched' })
+      );
+    });
+
+    it('gives the save warning the step title and puts the tier error in the summary', async () => {
+      mockSaveToS3.mockResolvedValue(failure('SlowDown'));
+      await saveImpl(state);
+      expect(mockWarningTitle).toHaveBeenCalledWith('Cloud cache save');
+      expect(mockWriteSaveSummary).toHaveBeenCalledTimes(1);
+      expect(mockWriteSaveSummary).toHaveBeenCalledWith(
+        expect.objectContaining({
+          savedTo: [],
+          outcome: 'error',
+          errors: ['Failed to save cache to S3: SlowDown'],
+        })
+      );
+    });
+
+    it('writes the summary with the error when the save throws', async () => {
+      mockBuildS3Tier.mockRejectedValue(new Error('Bucket name is required.'));
+      await saveImpl(state);
+      expect(mockWriteSaveSummary).toHaveBeenCalledTimes(1);
+      expect(mockWriteSaveSummary).toHaveBeenCalledWith(
+        expect.objectContaining({
+          savedTo: [],
+          outcome: 'error',
+          errors: ['Bucket name is required.'],
+        })
+      );
     });
 
     it('counts an existing object as saved', async () => {
@@ -400,7 +510,9 @@ describe('saveImpl', () => {
       state.setState(State.CachePaths, JSON.stringify(['~/.npm']));
       await saveImpl(state);
       expect(mockWarning).not.toHaveBeenCalled();
-      expect(mockSaveToS3).toHaveBeenCalledWith(tier, 'Linux-npm-fromrestore', ['~/.npm']);
+      expect(mockSaveToS3).toHaveBeenCalledWith(tier, 'Linux-npm-fromrestore', ['~/.npm'], {
+        rejected: undefined,
+      });
       expect(mockWriteSaveSummary).toHaveBeenCalledWith(
         expect.objectContaining({ key: 'Linux-npm-fromrestore', preset: 'npm' })
       );
@@ -420,6 +532,71 @@ describe('saveImpl', () => {
         expect.stringContaining('Preset "npm" found no lockfile to hash')
       );
       expect(mockSaveToS3).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('an S3 object that failed the integrity check on restore', () => {
+    const rejected = { objectKey: 'octo/app/Linux-npm-abc/cache.tar.zst', etag: '"bad"' };
+    const replacedSave: SaveOutcome = { ...s3Saved, replaced: true } as SaveOutcome;
+
+    it('passes the rejected object to the S3 save', async () => {
+      state.setState(State.CacheS3RejectedKey, JSON.stringify(rejected));
+      mockSaveToS3.mockResolvedValue(replacedSave);
+      await saveImpl(state);
+      expect(mockSaveToS3).toHaveBeenCalledWith(tier, 'Linux-npm-abc', ['~/.npm'], { rejected });
+      expect(outputs.get('cache-saved-sources')).toBe('s3');
+    });
+
+    it('clears the state once S3 holds an object of the key, so a second save keeps it', async () => {
+      state.setState(State.CacheS3RejectedKey, JSON.stringify(rejected));
+      mockSaveToS3.mockResolvedValue(replacedSave);
+      await saveImpl(state);
+      expect(state.getState(State.CacheS3RejectedKey)).toBe('');
+      await saveImpl(state);
+      expect(mockSaveToS3).toHaveBeenLastCalledWith(tier, 'Linux-npm-abc', ['~/.npm'], {
+        rejected: undefined,
+      });
+    });
+
+    it('keeps the state after a failed replacement, which only warns', async () => {
+      state.setState(State.CacheS3RejectedKey, JSON.stringify(rejected));
+      mockSaveToS3.mockResolvedValue(failure('upload interrupted'));
+      await saveImpl(state);
+      expect(mockWarning).toHaveBeenCalledWith('Failed to save cache to S3: upload interrupted');
+      expect(mockSetFailed).not.toHaveBeenCalled();
+      expect(process.exitCode).toBeUndefined();
+      expect(state.getState(State.CacheS3RejectedKey)).toBe(JSON.stringify(rejected));
+    });
+
+    it('reports the replacement in the metrics', async () => {
+      inputs.set(Inputs.MetricsFile, 'metrics.jsonl');
+      state.setState(State.CacheS3RejectedKey, JSON.stringify(rejected));
+      mockSaveToS3.mockResolvedValue(replacedSave);
+      await saveImpl(state);
+      const [metrics] = mockEmitMetrics.mock.calls[0];
+      expect(metrics).toEqual(
+        expect.objectContaining({ outcome: 'saved', extra: { replaced: true } })
+      );
+    });
+
+    it('ignores a state value that does not parse, and keeps any object', async () => {
+      state.setState(State.CacheS3RejectedKey, 'octo/app/Linux-npm-abc/cache.tar.zst');
+      await saveImpl(state);
+      expect(mockSaveToS3).toHaveBeenCalledWith(tier, 'Linux-npm-abc', ['~/.npm'], {
+        rejected: undefined,
+      });
+    });
+
+    it('also passes it to the S3 save in dual-cache mode, and reports the replacement', async () => {
+      inputs.set(Inputs.DualCache, 'true');
+      inputs.set(Inputs.MetricsFile, 'metrics.jsonl');
+      state.setState(State.CacheS3RejectedKey, JSON.stringify(rejected));
+      mockSaveToS3.mockResolvedValue(replacedSave);
+      await saveImpl(state);
+      expect(mockSaveToS3).toHaveBeenCalledWith(tier, 'Linux-npm-abc', ['~/.npm'], { rejected });
+      const [metrics] = mockEmitMetrics.mock.calls[0];
+      expect(metrics.extra).toEqual({ replaced: true });
+      expect(state.getState(State.CacheS3RejectedKey)).toBe('');
     });
   });
 
@@ -483,6 +660,24 @@ describe('saveImpl', () => {
       expect(mockSaveToGitHub).not.toHaveBeenCalled();
     });
 
+    it('writes the summary with the error when a strict save fails the step', async () => {
+      inputs.set(Inputs.DualCacheStrict, 'true');
+      mockSaveToS3.mockResolvedValue(failure('boom'));
+      await saveImpl(state);
+      expect(mockWriteSaveSummary).toHaveBeenCalledWith(
+        expect.objectContaining({ outcome: 'error', errors: ['Saving to S3 failed: boom'] })
+      );
+    });
+
+    it('passes an exact GitHub hit with skip-on-hit to the summary as an exact hit', async () => {
+      inputs.set(Inputs.DualCacheStrategy, 'skip-on-hit');
+      state.setState(State.CacheGithubExactHit, 'true');
+      await saveImpl(state);
+      expect(mockWriteSaveSummary).toHaveBeenCalledWith(
+        expect.objectContaining({ outcome: 'exists', exactHit: true })
+      );
+    });
+
     it('does not fail or warn in strict mode when GitHub skips the save', async () => {
       inputs.set(Inputs.DualCacheStrict, 'true');
       mockSaveToGitHub.mockResolvedValue(githubSkipped);
@@ -517,6 +712,28 @@ describe('saveImpl', () => {
       await saveImpl(state);
       expect(mockSetFailed).toHaveBeenCalledWith(
         'Saving to GitHub Actions Cache failed: cache service unavailable'
+      );
+    });
+
+    it('warns once and does not try to save when the GitHub service is not available', async () => {
+      mockExistsInGitHub.mockRejectedValue(new GitHubCacheUnavailableError('no service'));
+      await saveImpl(state);
+      expect(mockSaveToGitHub).not.toHaveBeenCalled();
+      expect(mockWarning).toHaveBeenCalledTimes(1);
+      expect(mockWarning).toHaveBeenCalledWith(
+        'Dual-cache GitHub Actions Cache save error: no service'
+      );
+      expect(mockSetFailed).not.toHaveBeenCalled();
+      expect(outputs.get('cache-saved-sources')).toBe('s3');
+    });
+
+    it('fails the step in strict mode when the GitHub service is not available', async () => {
+      inputs.set(Inputs.DualCacheStrict, 'true');
+      mockExistsInGitHub.mockRejectedValue(new GitHubCacheUnavailableError('no service'));
+      await saveImpl(state);
+      expect(mockSaveToGitHub).not.toHaveBeenCalled();
+      expect(mockSetFailed).toHaveBeenCalledWith(
+        'Saving to GitHub Actions Cache failed: no service'
       );
     });
 
@@ -806,7 +1023,7 @@ describe('saveImpl', () => {
 
     await saveImpl(state);
 
-    expect(mockHostMetricsFields).toHaveBeenCalledWith('gzip', 'eu-west-1');
+    expect(mockHostMetricsFields).toHaveBeenCalledWith('gzip', 'eu-west-1', 'save');
     expect(mockEmitMetrics.mock.calls[0][0]).toEqual(
       expect.objectContaining({ step: 'save', platform: 'bitbucket' })
     );

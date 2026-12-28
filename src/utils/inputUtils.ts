@@ -1,6 +1,7 @@
 import { getHost } from '../ci/host';
 import type { InputOptions } from '../ci/host';
 import { log } from '../ci/log';
+import { parseBoolean } from './bool';
 
 export function getInputAsArray(name: string, options?: InputOptions): string[] {
   return getHost()
@@ -9,9 +10,6 @@ export function getInputAsArray(name: string, options?: InputOptions): string[] 
     .map((s) => s.trim())
     .filter((x) => x !== '');
 }
-
-const TRUE_VALUES = ['true', 'True', 'TRUE'];
-const FALSE_VALUES = ['false', 'False', 'FALSE'];
 
 export function getInputAsBool(
   name: string,
@@ -22,11 +20,9 @@ export function getInputAsBool(
   if (!value) {
     return defaultValue;
   }
-  if (TRUE_VALUES.includes(value)) {
-    return true;
-  }
-  if (FALSE_VALUES.includes(value)) {
-    return false;
+  const parsed = parseBoolean(value);
+  if (parsed !== undefined) {
+    return parsed;
   }
   log.warning(
     `Input "${name}" must be one of true, True, TRUE, false, False, FALSE; got "${value}". Using "${defaultValue}".`
@@ -110,6 +106,21 @@ export function isValidEvent(): boolean {
   // GitHub Actions events that are not tied to a ref (e.g. issues, discussion) might not be appropriate for caching
   // actions/cache warns if event is not ref-based, but allows execution
   return Boolean(event);
+}
+
+const NAMED_ESCAPES: Record<string, string> = { '\n': '\\n', '\r': '\\r', '\t': '\\t' };
+
+/**
+ * Escapes control characters in an object key before it goes into a log line. A listed key is
+ * data from the bucket: a raw line break would let it start a new line, and a line that starts
+ * with `::` is a workflow command. An ordinary key comes back unchanged.
+ */
+export function escapeKey(key: string): string {
+  return key.replace(
+    // eslint-disable-next-line no-control-regex
+    /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g,
+    (char) => NAMED_ESCAPES[char] ?? `\\u${char.charCodeAt(0).toString(16).padStart(4, '0')}`
+  );
 }
 
 export function formatSize(bytes?: number): string {

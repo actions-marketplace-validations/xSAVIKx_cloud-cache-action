@@ -43,6 +43,10 @@ The [Security guide](../guide/security.md#minio-and-rustfs) shows a policy that 
 
 ## Workflow example
 
+The general examples in these docs use the secret names `S3_ACCESS_KEY` and `S3_SECRET_KEY`.
+This page uses `RUSTFS_ACCESS_KEY` and `RUSTFS_SECRET_KEY` for the same two values. The secret
+names in your repository and the secret names in your workflow must be the same.
+
 Use `provider: rustfs` to select path-style addressing and the `us-east-1` default region.
 
 ```yaml
@@ -132,7 +136,7 @@ TEST_S3_ENDPOINT=http://127.0.0.1:9010 TEST_S3_PROVIDER=rustfs REQUIRE_S3=1 npm 
 - **Checksums**: for this provider, the action sends request checksums only when S3 requires them,
   because many S3-compatible services reject the CRC checksums recent AWS SDKs send by default.
   Nothing to configure.
-- **Expiry**: the action never deletes caches. Use a RustFS lifecycle policy, or the
+- **Expiry**: the action does not expire caches. Use a RustFS lifecycle policy, or the
   [`prune` sub-action](../guide/pruning.md), so old caches
   do not accumulate.
 

@@ -1,4 +1,4 @@
-﻿name: Provider - Amazon S3
+name: Provider - Amazon S3
 
 on:
   push:
@@ -29,12 +29,12 @@ jobs:
 
       - name: Check AWS credentials
         id: check-secrets
+        env:
+          BUCKET: ${{ secrets.AWS_S3_BUCKET || secrets.AWS_BUCKET }}
+          ROLE: ${{ secrets.AWS_ROLE_TO_ASSUME }}
+          ACCESS_KEY: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          SECRET_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
         run: |
-          BUCKET="${{ secrets.AWS_S3_BUCKET || secrets.AWS_BUCKET }}"
-          ROLE="${{ secrets.AWS_ROLE_TO_ASSUME }}"
-          ACCESS_KEY="${{ secrets.AWS_ACCESS_KEY_ID }}"
-          SECRET_KEY="${{ secrets.AWS_SECRET_ACCESS_KEY }}"
-
           if [ -z "$BUCKET" ]; then
             echo "has_secrets=false" >> "$GITHUB_OUTPUT"
             echo "::notice::AWS S3 bucket secret (AWS_S3_BUCKET or AWS_BUCKET) is not configured. Skipping live AWS S3 integration test."
@@ -51,7 +51,7 @@ jobs:
 
       - name: Configure AWS Credentials via OIDC
         if: steps.check-secrets.outputs.has_secrets == 'true' && steps.check-secrets.outputs.auth_mode == 'oidc'
-        uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
         with:
           role-to-assume: ${{ secrets.AWS_ROLE_TO_ASSUME }}
           aws-region: ${{ secrets.AWS_REGION || 'us-east-1' }}

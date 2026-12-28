@@ -1,16 +1,16 @@
 import { getHost } from '../ci/host';
-import { log } from '../ci/log';
+import { log, setWarningTitle } from '../ci/log';
 import { Outputs, State } from '../constants';
 import { NullStateProvider, type IStateProvider } from '../state';
 import { isWriteAccessDeniedError } from '../storage/errors';
 import { isValidEvent } from '../utils/inputUtils';
-import { getCacheMode, isCacheWritable } from './cacheMode';
+import { GitHubCacheUnavailableError, getCacheMode, isCacheWritable } from './cacheMode';
 import { readCacheConfig, type CacheConfig } from './config';
 import { emitMetrics, hostMetricsFields, type StepMetrics } from './metrics';
 import { formatTimings } from './timings';
-import { toError, type S3ObjectInfo } from './outcomes';
+import { toError, type RejectedObject, type S3ObjectInfo } from './outcomes';
 import { applyPreset, readPreset } from './presets';
-import { buildS3Tier, saveToS3, type S3Tier } from './s3Tier';
+import { buildS3Tier, saveToS3, type S3Tier, type SaveToS3Options } from './s3Tier';
 import { writeSaveSummary } from './summary';
 
 /** What got saved where, so the caller can build the job summary and its own return value. */
@@ -27,6 +27,46 @@ interface SaveResult {
   outcome: Extract<StepMetrics['outcome'], 'saved' | 'exists' | 'skipped' | 'error'>;
   /** A tier error that was warned away rather than thrown, when nothing was saved. */
   error?: string;
+  /** True when the S3 upload replaced an object that failed the integrity check. */
+  replaced?: boolean;
+  /** Why a tier did not save, for a `skipped` outcome, for example `no paths matched`. */
+  skipReason?: string;
+}
+
+/**
+ * Reads the object that the restore rejected in the integrity check. A value that does not parse
+ * gives undefined, and the save then keeps any object at its key as usual.
+ */
+function readRejected(stateProvider: IStateProvider): RejectedObject | undefined {
+  const value = stateProvider.getState(State.CacheS3RejectedKey);
+  if (!value) {
+    return undefined;
+  }
+  try {
+    const parsed = JSON.parse(value) as Partial<RejectedObject> | null;
+    if (typeof parsed?.objectKey === 'string' && typeof parsed.etag === 'string') {
+      return { objectKey: parsed.objectKey, etag: parsed.etag };
+    }
+  } catch {
+    // Falls through.
+  }
+  log.debug(`Ignoring the unreadable ${State.CacheS3RejectedKey} state.`);
+  return undefined;
+}
+
+/** The annotation title of each save warning, so a job with several cache steps shows which one warned. */
+const WARNING_TITLE = 'Cloud cache save';
+
+/**
+ * Tier errors that the current save warned about, for the job summary. `saveImpl` empties it at
+ * the start of each step.
+ */
+let stepErrors: string[] = [];
+
+/** Logs a tier error as a warning with the save title, and keeps its text for the job summary. */
+function warnTierError(message: string): void {
+  log.warning(message, WARNING_TITLE);
+  stepErrors.push(message);
 }
 
 const ACCESS_DENIED_HINT =
@@ -63,6 +103,7 @@ async function setUpS3(
   try {
     const tier = await buildS3Tier(config, process.env, {
       compression: stateProvider.getState(State.CacheCompression),
+      uploads: true,
     });
     getHost().setOutput(Outputs.CacheStorageProvider, tier.storage.providerConfig.provider);
     return tier;
@@ -71,7 +112,7 @@ async function setUpS3(
     if (!otherTierMayServe) {
       throw err;
     }
-    log.warning(`S3 client initialization failed during save: ${toError(err).message}`);
+    warnTierError(`S3 client initialization failed during save: ${toError(err).message}`);
     return undefined;
   }
 }
@@ -79,7 +120,8 @@ async function setUpS3(
 async function saveSingleTier(
   config: CacheConfig,
   s3: S3Tier | undefined,
-  s3ExactHit: boolean
+  s3ExactHit: boolean,
+  s3Options: SaveToS3Options
 ): Promise<SaveResult> {
   if (s3ExactHit) {
     log.info(`Cache hit occurred on the primary key ${config.primaryKey}, not saving cache.`);
@@ -89,8 +131,9 @@ async function saveSingleTier(
 
   // A tier error the step only warned about still makes the outcome an error, not a plain skip.
   let warnedError: string | undefined;
+  let skipReason: string | undefined;
   if (s3) {
-    const outcome = await saveToS3(s3, config.primaryKey, config.paths);
+    const outcome = await saveToS3(s3, config.primaryKey, config.paths, s3Options);
     switch (outcome.kind) {
       case 'saved':
       case 'exists':
@@ -103,13 +146,14 @@ async function saveSingleTier(
           transferMs: outcome.transferMs,
           archiveMs: outcome.archiveMs,
           outcome: outcome.kind,
+          replaced: outcome.kind === 'saved' && outcome.replaced === true ? true : undefined,
         };
       case 'skipped':
         getHost().setOutput(Outputs.CacheSavedSources, 'none');
-        return { sources: [], outcome: 'skipped' };
+        return { sources: [], outcome: 'skipped', skipReason: outcome.reason };
       case 'error': {
         const error = s3SaveError(outcome.error);
-        log.warning(`Failed to save cache to S3: ${error.message}`);
+        warnTierError(`Failed to save cache to S3: ${error.message}`);
         warnedError = error.message;
         break;
       }
@@ -135,11 +179,13 @@ async function saveSingleTier(
         getHost().setOutput(Outputs.CacheSavedSources, 'github');
         return { sources: ['github'], outcome: 'saved' };
       case 'error':
-        log.warning(`Failed to save cache to GitHub Actions Cache: ${outcome.error.message}`);
+        warnTierError(`Failed to save cache to GitHub Actions Cache: ${outcome.error.message}`);
         warnedError = outcome.error.message;
         break;
       case 'exists':
+        break;
       case 'skipped':
+        skipReason = outcome.reason;
         break;
       default: {
         const unreachable: never = outcome;
@@ -150,14 +196,15 @@ async function saveSingleTier(
   getHost().setOutput(Outputs.CacheSavedSources, 'none');
   return warnedError
     ? { sources: [], outcome: 'error', error: warnedError }
-    : { sources: [], outcome: 'skipped' };
+    : { sources: [], outcome: 'skipped', skipReason };
 }
 
 async function saveBothTiers(
   config: CacheConfig,
   s3: S3Tier | undefined,
   s3ExactHit: boolean,
-  githubExactHit: boolean
+  githubExactHit: boolean,
+  s3Options: SaveToS3Options
 ): Promise<SaveResult> {
   const present = new Set<'s3' | 'github'>();
   let size: number | undefined;
@@ -167,13 +214,15 @@ async function saveBothTiers(
   // Only an upload this step actually performed makes the outcome "saved"; tiers that already
   // held the key report "exists".
   let uploaded = false;
+  let replaced = false;
   // A tier error the step only warned about still makes the outcome an error, not a plain skip.
   let warnedError: string | undefined;
+  let skipReason: string | undefined;
   const tierFailed = (tier: string, error: Error): void => {
     if (config.dualCacheStrict) {
       throw new Error(`Saving to ${tier} failed: ${error.message}`, { cause: error });
     }
-    log.warning(`Dual-cache ${tier} save error: ${error.message}`);
+    warnTierError(`Dual-cache ${tier} save error: ${error.message}`);
     warnedError = error.message;
   };
 
@@ -188,7 +237,7 @@ async function saveBothTiers(
   if (s3ExactHit) {
     present.add('s3');
   } else if (!skipBoth && s3) {
-    const outcome = await saveToS3(s3, config.primaryKey, config.paths);
+    const outcome = await saveToS3(s3, config.primaryKey, config.paths, s3Options);
     switch (outcome.kind) {
       case 'saved':
       case 'exists':
@@ -199,8 +248,10 @@ async function saveBothTiers(
         transferMs = outcome.transferMs;
         archiveMs = outcome.archiveMs;
         uploaded ||= outcome.kind === 'saved';
+        replaced = outcome.kind === 'saved' && outcome.replaced === true;
         break;
       case 'skipped':
+        skipReason = outcome.reason;
         break;
       case 'error':
         tierFailed('S3', s3SaveError(outcome.error));
@@ -228,9 +279,13 @@ async function saveBothTiers(
       );
     } catch (err) {
       tierFailed('GitHub Actions Cache', toError(err));
+      if (err instanceof GitHubCacheUnavailableError) {
+        // A save attempt would only give the same error a second time.
+        githubTier = undefined;
+      }
     }
     if (githubTier === undefined) {
-      // The tier did not load, and tierFailed has warned. There is nothing to save with.
+      // The tier did not load or has no service, and tierFailed has warned. Nothing to save with.
     } else if (alreadyThere) {
       log.info(
         `GitHub Actions Cache already has key "${config.primaryKey}"; not uploading it again.`
@@ -252,7 +307,9 @@ async function saveBothTiers(
           tierFailed('GitHub Actions Cache', outcome.error);
           break;
         case 'exists':
+          break;
         case 'skipped':
+          skipReason ??= outcome.reason;
           break;
         default: {
           const unreachable: never = outcome;
@@ -268,7 +325,7 @@ async function saveBothTiers(
   if (sources.length === 0) {
     return warnedError
       ? { sources: [], objectKey, transferMs, outcome: 'error', error: warnedError }
-      : { sources: [], objectKey, transferMs, outcome: 'skipped' };
+      : { sources: [], objectKey, transferMs, outcome: 'skipped', skipReason };
   }
   return {
     size,
@@ -277,6 +334,7 @@ async function saveBothTiers(
     transferMs,
     archiveMs,
     outcome: uploaded ? 'saved' : 'exists',
+    replaced: replaced ? true : undefined,
   };
 }
 
@@ -296,7 +354,7 @@ export async function saveImpl(stateProvider: IStateProvider): Promise<number | 
     reported = true;
     const full = {
       ...metrics,
-      ...hostMetricsFields(compression, region),
+      ...hostMetricsFields(compression, region, 'save'),
       timestamp: new Date().toISOString(),
       durationMs: Date.now() - start,
     };
@@ -306,10 +364,16 @@ export async function saveImpl(stateProvider: IStateProvider): Promise<number | 
     }
     emitMetrics(full, config?.metricsFile ?? '', getHost().context().workspace);
   };
+  stepErrors = [];
+  // One summary per step: a throw after the summary must not write a second one.
+  let summarized = false;
+  // Warnings from shared code (the config, the S3 tier) also get the title of this step.
+  setWarningTitle(WARNING_TITLE);
   try {
     if (!isValidEvent()) {
       log.warning(
-        `Event Validation Warning: The event type ${getHost().context().eventName} may not be tied to a branch or tag ref.`
+        `Event Validation Warning: The event type ${getHost().context().eventName} may not be tied to a branch or tag ref.`,
+        WARNING_TITLE
       );
     }
 
@@ -338,12 +402,18 @@ export async function saveImpl(stateProvider: IStateProvider): Promise<number | 
       return;
     }
     if (!config.primaryKey) {
-      log.warning('Key is not specified. Set key and path, or set preset. Skipping cache save.');
+      log.warning(
+        'Key is not specified. Set key and path, or set preset. Skipping cache save.',
+        WARNING_TITLE
+      );
       skip('no key');
       return;
     }
     if (config.paths.length === 0) {
-      log.warning('No paths specified to cache. Set path, or set preset. Skipping save.');
+      log.warning(
+        'No paths specified to cache. Set path, or set preset. Skipping save.',
+        WARNING_TITLE
+      );
       skip('no paths');
       return;
     }
@@ -357,6 +427,7 @@ export async function saveImpl(stateProvider: IStateProvider): Promise<number | 
       getHost().setOutput(Outputs.CacheSavedSources, 'none');
       getHost().setOutput(Outputs.CacheSaveDurationMs, String(Date.now() - start));
       skip(`ACTIONS_CACHE_MODE=${cacheMode}`);
+      summarized = true;
       await writeSaveSummary({
         jobSummary: config.jobSummary,
         key: config.primaryKey,
@@ -371,14 +442,22 @@ export async function saveImpl(stateProvider: IStateProvider): Promise<number | 
 
     const s3ExactHit = stateProvider.getState(State.CacheS3ExactHit) === 'true';
     const githubExactHit = stateProvider.getState(State.CacheGithubExactHit) === 'true';
+    // Set by the restore when the object of the primary key failed the integrity check.
+    const rejected = readRejected(stateProvider);
+    const s3Options: SaveToS3Options = { rejected };
     const s3 = await setUpS3(config, stateProvider);
     provider = s3?.storage.providerConfig.provider;
     compression = s3?.compression.method;
     region = s3?.storage.providerConfig.region;
 
     const result = config.dualCache
-      ? await saveBothTiers(config, s3, s3ExactHit, githubExactHit)
-      : await saveSingleTier(config, s3, s3ExactHit);
+      ? await saveBothTiers(config, s3, s3ExactHit, githubExactHit, s3Options)
+      : await saveSingleTier(config, s3, s3ExactHit, s3Options);
+    if (stateProvider.getState(State.CacheS3RejectedKey) && result.sources.includes('s3')) {
+      // S3 now holds a replacement or another object of the key. A second save with the same
+      // state (a CLI state file) must not replace that object again.
+      stateProvider.setState(State.CacheS3RejectedKey, '');
+    }
     getHost().setOutput(Outputs.CacheSaveDurationMs, String(Date.now() - start));
     getHost().setOutput(Outputs.CacheTransferDurationMs, String(result.transferMs ?? 0));
     getHost().setOutput(Outputs.CacheBytes, String(result.size ?? 0));
@@ -393,8 +472,15 @@ export async function saveImpl(stateProvider: IStateProvider): Promise<number | 
       archiveDurationMs: result.archiveMs,
       streaming: config.streaming,
       outcome: result.outcome,
-      extra: result.error ? { error: result.error } : undefined,
+      extra:
+        result.error || result.replaced
+          ? {
+              ...(result.error ? { error: result.error } : {}),
+              ...(result.replaced ? { replaced: true } : {}),
+            }
+          : undefined,
     });
+    summarized = true;
     await writeSaveSummary({
       jobSummary: config.jobSummary,
       key: config.primaryKey,
@@ -403,6 +489,11 @@ export async function saveImpl(stateProvider: IStateProvider): Promise<number | 
       durationMs: Date.now() - start,
       preset: config.preset,
       paths: config.paths,
+      outcome: result.outcome,
+      // An "exists" outcome after an exact restore hit means that no save was necessary.
+      exactHit: s3ExactHit || (config.dualCache && githubExactHit),
+      skipReason: result.skipReason,
+      errors: stepErrors,
     });
     return config.dualCache ? undefined : result.size;
   } catch (err) {
@@ -419,8 +510,23 @@ export async function saveImpl(stateProvider: IStateProvider): Promise<number | 
     if (strict) {
       getHost().setFailed(message);
     } else {
-      log.warning(`Save cache encountered error: ${message}`);
+      log.warning(`Save cache encountered error: ${message}`, WARNING_TITLE);
     }
+    // A save that throws (a strict tier error, no bucket) still writes its row and the error.
+    if (config !== undefined && !summarized) {
+      await writeSaveSummary({
+        jobSummary: config.jobSummary,
+        key: config.primaryKey,
+        savedTo: [],
+        durationMs: Date.now() - start,
+        preset: config.preset,
+        paths: config.paths,
+        outcome: 'error',
+        errors: [...stepErrors, message],
+      });
+    }
+  } finally {
+    setWarningTitle(undefined);
   }
 }
 

@@ -90,6 +90,10 @@ Store the credentials in **Settings** > **Secrets and variables** > **Actions** 
 
 ## Workflow example
 
+The general examples in these docs use the secret names `S3_ACCESS_KEY` and `S3_SECRET_KEY`.
+This page uses `MINIO_ACCESS_KEY` and `MINIO_SECRET_KEY` for the same two values. The secret
+names in your repository and the secret names in your workflow must be the same.
+
 > [!TIP]
 > **Path-Style Addressing**: Set `force-path-style: true` for MinIO, unless you configured wildcard DNS subdomains (virtual-host style) for your buckets.
 
@@ -159,7 +163,7 @@ For a persistent MinIO server or cluster on private infrastructure (for example,
     access-key: ${{ secrets.MINIO_ACCESS_KEY }}
     secret-key: ${{ secrets.MINIO_SECRET_KEY }}
     force-path-style: true
-    key: ${{ runner.os }}-build-${{ hashFiles('**/lock') }}
+    key: ${{ runner.os }}-build-${{ hashFiles('**/package-lock.json') }}
     path: build/
 ```
 
@@ -184,7 +188,7 @@ When the container runs:
 
 - **Checksums**: for this provider, the action sends request checksums only when S3 requires them, because many S3-compatible services reject the CRC checksums recent AWS SDKs send by default. Nothing to configure.
 - **Concurrent saves**: MinIO enforces the conditional create (`If-None-Match`). See [Safe Concurrent Saves](../guide/storage.md#safe-concurrent-saves).
-- **Expiry**: the action never deletes caches. Add a lifecycle rule that expires objects after 30–60 days so old caches do not accumulate.
+- **Expiry**: the action does not expire caches. Add a lifecycle rule that expires objects after 30–60 days so old caches do not accumulate.
 - **Incomplete uploads**: MinIO lists no incomplete multipart upload for a prefix that is not a full object key (measured on 2026-10-21 with the CI image). The `prune` input `abort-uploads-older-than-hours` therefore finds no upload and aborts none. Use the `--abort-incomplete-multipart-upload-days` lifecycle rule above instead.
 
 ### Live CI workflow

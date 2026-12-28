@@ -8,7 +8,7 @@ To use Fastly Object Storage as a GitHub Actions cache, create a private bucket 
 pair with **Read/Write** access to that bucket. Then set the regional `endpoint`, `bucket`,
 `access-key` and `secret-key` on `xSAVIKx/cloud-cache-action@v1`.
 
-[Fastly Object Storage](https://www.fastly.com/products/object-storage) is S3-compatible cloud
+[Fastly Object Storage](https://www.fastly.com/products/storage) is S3-compatible cloud
 storage from Fastly.
 
 ## Requirements
@@ -51,12 +51,16 @@ Store the credentials in **Settings** > **Secrets and variables** > **Actions** 
 
 ## Workflow example
 
+The general examples in these docs use the secret names `S3_ACCESS_KEY` and `S3_SECRET_KEY`.
+This page uses `FASTLY_ACCESS_KEY` and `FASTLY_SECRET_KEY` for the same two values. The secret
+names in your repository and the secret names in your workflow must be the same.
+
 ```yaml
 - name: Cache dependencies using Fastly Object Storage
   uses: xSAVIKx/cloud-cache-action@v1
   with:
     bucket: my-fastly-cache-bucket
-    endpoint: https://object.us-east-1.fastlystorage.com # Your region
+    endpoint: https://us-east-1.object.fastlystorage.app # Your region
     access-key: ${{ secrets.FASTLY_ACCESS_KEY }}
     secret-key: ${{ secrets.FASTLY_SECRET_KEY }}
     key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
@@ -72,4 +76,12 @@ Store the credentials in **Settings** > **Secrets and variables** > **Actions** 
 ## Notes
 
 - **Checksums**: for this provider, the action sends request checksums only when S3 requires them, because many S3-compatible services reject the CRC checksums recent AWS SDKs send by default. Nothing to configure.
-- **Expiry**: the action never deletes caches. Use the lifecycle rule above, or the [`prune` sub-action](../guide/pruning.md).
+- **Expiry**: the action does not expire caches. Use the lifecycle rule above, or the [`prune` sub-action](../guide/pruning.md).
+
+### Live CI workflow
+
+The repository has a live test workflow for Fastly Object Storage. The workflow file is [`.github/workflows/provider-fastly.yml`](https://github.com/xSAVIKx/cloud-cache-action/blob/main/.github/workflows/provider-fastly.yml). It runs on `main`, every night and on manual dispatch. It saves a cache, restores it, and compares the checksum. When the repository has no Fastly secrets, the job skips the test and does not fail.
+
+::: details `.github/workflows/provider-fastly.yml` (Click to view full workflow)
+<<< ../../.github/workflows/provider-fastly.yml{yaml}
+:::

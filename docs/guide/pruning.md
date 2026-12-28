@@ -30,7 +30,7 @@ jobs:
       - uses: xSAVIKx/cloud-cache-action/prune@v1
         with:
           bucket: my-ci-cache-bucket
-          endpoint: https://<account_id>.r2.cloudflarestorage.com # Or AWS, GCS, B2, MinIO, etc.
+          endpoint: https://<account-id>.r2.cloudflarestorage.com # Or AWS, GCS, B2, MinIO, etc.
           access-key: ${{ secrets.S3_ACCESS_KEY }}
           secret-key: ${{ secrets.S3_SECRET_KEY }}
           older-than-days: 30
@@ -51,12 +51,12 @@ Set at least one of `older-than-days`, `keep-latest`, `max-total-size` and `abor
 | `older-than-days`                  |    No    |             —              | Delete cache archives whose last-modified time is older than this many days |
 | `keep-latest`                      |    No    |             —              | Positive integer. In each ref, never delete the N most recently modified archives. Alone, it deletes every other archive of the ref |
 | `max-total-size`                   |    No    |             —              | Total size budget in bytes (a plain integer). Delete the oldest archives until the total fits |
-| `abort-uploads-older-than-hours`   |    No    |             —              | Positive integer. Abort incomplete multipart uploads in the prune scope that started more than this many hours ago. Deletes no archive. Set it above the duration of your longest save. Has no effect on SeaweedFS and MinIO (see below) |
+| `abort-uploads-older-than-hours`   |    No    |             —              | Positive integer. Abort incomplete multipart uploads in the prune scope that started more than this many hours ago. Deletes no archive. Set it above the duration of your longest save. Has no effect on MinIO and on SeaweedFS 4.46 (see below) |
 | `ref`                               |    No    |     _(every ref)_          | Prune only caches under this full Git ref (`refs/heads/main`); empty means every ref |
 | `dry-run`                           |    No    |          `false`           | List cache archives that would be pruned without deleting anything          |
 | `endpoint`                         |    No    |          Auto/AWS          | Custom S3-compatible endpoint URL                                           |
 | `region`                           |    No    |      Auto/`us-east-1`      | AWS or S3 provider region                                                    |
-| `provider`                         |    No    |            Auto            | Preset: `aws`, `r2`, `gcs`, `b2`, `fastly`, `garage`, `seaweedfs`, `minio`  |
+| `provider`                         |    No    |            Auto            | Preset: `aws`, `r2`, `gcs`, `b2`, `fastly`, `garage`, `seaweedfs`, `minio`, `rustfs`  |
 | `access-key` / `accessKey`         |    No    |    `AWS_ACCESS_KEY_ID`     | S3 Access Key ID                                                             |
 | `secret-key` / `secretKey`         |    No    |  `AWS_SECRET_ACCESS_KEY`   | S3 Secret Access Key                                                         |
 | `session-token` / `sessionToken`   |    No    |    `AWS_SESSION_TOKEN`     | S3 Session Token                                                             |
@@ -100,7 +100,7 @@ outcome of `pruned`, the pruned byte total, the step's `durationMs`, and the tal
 
 The line is written once the prune has finished, so a step that fails earlier writes none. Writing
 the file is best-effort: a write error only logs `Could not write metrics to <path>: <reason>` and
-never fails the step. See [Metrics and Timings](./getting-started.md#metrics-and-timings) for the
+never fails the step. See [Metrics and Timings](./how-it-works.md#metrics-and-timings) for the
 fields the other steps emit.
 
 ## What gets pruned
@@ -150,16 +150,18 @@ incomplete uploads and deletes no archive. Each rule is optional, and at least o
   save then fails. The minimum is 1 hour.
 
   This rule works only when the provider lists the uploads under a prefix, with their start time.
-  The behaviour below was measured on 2026-10-21 with the servers of the CI suite:
+  The behaviour below was measured with the servers of the CI suite, on 2026-10-21 and, for
+  SeaweedFS 4.56, on 2026-12-11:
 
   | Server              | What `ListMultipartUploads` returns                         | Result                                     |
   | ------------------- | ----------------------------------------------------------- | ------------------------------------------ |
   | RustFS 1.0.0        | The uploads under the prefix, with the `Initiated` time     | Prune aborts the stale uploads             |
   | Garage 2.4.1        | The uploads under the prefix, with the `Initiated` time     | Prune aborts the stale uploads             |
+  | SeaweedFS 4.56      | The uploads under the prefix, with the `Initiated` time     | Prune aborts the stale uploads             |
   | SeaweedFS 4.46      | The uploads under the prefix, with no `Initiated` time      | Prune aborts none and warns with the count |
   | MinIO (2026-03-30)  | No upload, unless the prefix is a full object key           | Prune finds no upload and aborts none      |
 
-  On SeaweedFS and MinIO, use a lifecycle rule of the server if it has one (for MinIO,
+  On SeaweedFS 4.46 and MinIO, use a lifecycle rule of the server if it has one (for MinIO,
   `mc ilm rule add --abort-incomplete-multipart-upload-days`). Other providers were not measured.
 
 "Each ref" is the ref segment of your `s3-key-pattern`. When the pattern has no `${ref}` (or

@@ -10,6 +10,8 @@ const inputs = new Map<string, string>();
 const outputs = new Map<string, string>();
 const mockSetFailed = jest.fn<(message: string) => void>();
 const mockWarning = jest.fn<(message: string) => void>();
+// The annotation title of each warning. mockWarning gets the message alone.
+const mockWarningTitle = jest.fn<(title: string | undefined) => void>();
 const mockBuildS3Tier = jest.fn<(config: unknown) => Promise<S3Tier>>();
 const mockRestoreFromS3 =
   jest.fn<
@@ -20,6 +22,8 @@ const mockRestoreFromS3 =
       lookupOnly: boolean
     ) => Promise<RestoreOutcome>
   >();
+const mockDeleteRejectedObject =
+  jest.fn<(tier: S3Tier, rejected: { objectKey: string; etag: string }) => Promise<string>>();
 const mockRestoreFromGitHub =
   jest.fn<
     (
@@ -41,7 +45,10 @@ jest.unstable_mockModule('@actions/core', () => ({
   },
   setFailed: mockSetFailed,
   info: mockCoreInfo,
-  warning: mockWarning,
+  warning: (message: string, properties?: { title?: string }) => {
+    mockWarning(message);
+    mockWarningTitle(properties?.title);
+  },
   debug: jest.fn(),
   saveState: jest.fn(),
   getState: () => '',
@@ -51,6 +58,7 @@ jest.unstable_mockModule('@actions/core', () => ({
 jest.unstable_mockModule('../../../src/core/s3Tier', () => ({
   buildS3Tier: mockBuildS3Tier,
   restoreFromS3: mockRestoreFromS3,
+  deleteRejectedObject: mockDeleteRejectedObject,
 }));
 jest.unstable_mockModule('../../../src/core/githubTier', () => ({
   restoreFromGitHub: mockRestoreFromGitHub,
@@ -79,8 +87,9 @@ jest.unstable_mockModule('../../../src/core/metrics', () => ({
 const { restoreImpl, runRestore, runRestoreOnly } = await import('../../../src/core/restoreImpl');
 
 const tier = {
-  storage: { providerConfig: { provider: 'seaweedfs', region: 'eu-west-1' } },
+  storage: { bucket: 'ci-cache', providerConfig: { provider: 'seaweedfs', region: 'eu-west-1' } },
   compression: { method: 'zstd', archiveFilename: 'cache.tar.zst' },
+  restoreRefs: ['refs/heads/feature-x', 'refs/heads/main'],
 } as unknown as S3Tier;
 const s3Hit = (matchedKey: string, exact: boolean): RestoreOutcome => ({
   kind: 'hit',
@@ -98,6 +107,13 @@ const miss: RestoreOutcome = { kind: 'miss' };
 const failure = (message: string): RestoreOutcome => ({ kind: 'error', error: new Error(message) });
 
 describe('restoreImpl', () => {
+  // Each warning of the step, in each test, has the annotation title of the step.
+  afterEach(() => {
+    expect(mockWarningTitle.mock.calls).toEqual(
+      mockWarning.mock.calls.map(() => ['Cloud cache restore'])
+    );
+  });
+
   let state: MemoryState;
 
   beforeEach(() => {
@@ -152,6 +168,18 @@ describe('restoreImpl', () => {
         source: 's3',
         size: 2048,
       })
+    );
+  });
+
+  it('escapes control characters in the matched key before it goes to the log', async () => {
+    mockRestoreFromS3.mockResolvedValue(s3Hit('Linux-npm-\n::error title=injected::x', false));
+
+    await restoreImpl(state, false);
+
+    const lines = mockCoreInfo.mock.calls.map(([message]) => message);
+    expect(lines.some((line) => line.includes('\n'))).toBe(false);
+    expect(lines).toContain(
+      'Cache restored from s3 with key: Linux-npm-\\n::error title=injected::x'
     );
   });
 
@@ -247,10 +275,246 @@ describe('restoreImpl', () => {
     );
   });
 
+  describe('an S3 object that fails the integrity check', () => {
+    const objectKey = 'octo/app/Linux-npm-abc/cache.tar.zst';
+    const stored = JSON.stringify({ objectKey, etag: '"bad"' });
+    const rejected = (key?: string): RestoreOutcome => ({
+      kind: 'error',
+      error: new Error(`Integrity check failed for s3://bucket/${objectKey}`),
+      ...(key ? { rejected: { objectKey: key, etag: '"bad"' } } : {}),
+    });
+
+    it('records the rejected object key for the post step and counts as a miss', async () => {
+      mockRestoreFromS3.mockResolvedValue(rejected(objectKey));
+      await expect(restoreImpl(state, false)).resolves.toBeUndefined();
+      expect(state.getState(State.CacheS3RejectedKey)).toBe(stored);
+      expect(state.getState(State.CacheS3ExactHit)).toBe('');
+      expect(outputs.get('cache-hit')).toBe('false');
+      expect(mockWarning).toHaveBeenCalledWith(expect.stringContaining('Integrity check failed'));
+      expect(mockSetFailed).not.toHaveBeenCalled();
+    });
+
+    it('records nothing when the failed object is not the exact primary key', async () => {
+      mockRestoreFromS3.mockResolvedValue(rejected(undefined));
+      await restoreImpl(state, false);
+      expect(state.values.has(State.CacheS3RejectedKey)).toBe(false);
+    });
+
+    it('records nothing for another S3 error', async () => {
+      mockRestoreFromS3.mockResolvedValue(failure('download interrupted'));
+      await restoreImpl(state, false);
+      expect(state.values.has(State.CacheS3RejectedKey)).toBe(false);
+    });
+
+    it('still fails the step when fail-on-cache-miss is set', async () => {
+      inputs.set(Inputs.FailOnCacheMiss, 'true');
+      mockRestoreFromS3.mockResolvedValue(rejected(objectKey));
+      await restoreImpl(state, false);
+      expect(mockSetFailed).toHaveBeenCalledWith(expect.stringContaining('fail-on-cache-miss'));
+    });
+
+    it('still moves on to GitHub in non-strict dual-cache mode', async () => {
+      inputs.set(Inputs.DualCache, 'true');
+      mockRestoreFromS3.mockResolvedValue(rejected(objectKey));
+      mockRestoreFromGitHub.mockResolvedValue(githubHit('Linux-npm-abc', true));
+      await expect(restoreImpl(state, false)).resolves.toBe('Linux-npm-abc');
+      expect(state.getState(State.CacheS3RejectedKey)).toBe(stored);
+    });
+
+    describe('with delete-corrupt-cache', () => {
+      const rejectedObject = { objectKey, etag: '"bad"' };
+      let restoreEnv: (() => void) | undefined;
+
+      beforeEach(() => {
+        inputs.set(Inputs.DeleteCorruptCache, 'true');
+        mockDeleteRejectedObject.mockResolvedValue('deleted');
+      });
+      afterEach(() => {
+        restoreEnv?.();
+        restoreEnv = undefined;
+      });
+
+      it('deletes the rejected object, pinned to its ETag, and still counts as a miss', async () => {
+        mockRestoreFromS3.mockResolvedValue(rejected(objectKey));
+        await expect(restoreImpl(state, false)).resolves.toBeUndefined();
+        expect(mockDeleteRejectedObject).toHaveBeenCalledWith(
+          tier,
+          rejectedObject,
+          'Linux-npm-abc'
+        );
+        expect(outputs.get('cache-hit')).toBe('false');
+        expect(mockSetFailed).not.toHaveBeenCalled();
+      });
+
+      it('does not delete when the input is off', async () => {
+        inputs.set(Inputs.DeleteCorruptCache, 'false');
+        mockRestoreFromS3.mockResolvedValue(rejected(objectKey));
+        await restoreImpl(state, false);
+        expect(mockDeleteRejectedObject).not.toHaveBeenCalled();
+      });
+
+      it('does not delete a restore-key match or an object after another error', async () => {
+        mockRestoreFromS3.mockResolvedValue(rejected(undefined));
+        await restoreImpl(state, false);
+        mockRestoreFromS3.mockResolvedValue(failure('download interrupted'));
+        await restoreImpl(state, false);
+        expect(mockDeleteRejectedObject).not.toHaveBeenCalled();
+      });
+
+      it('does not fail the step when the delete fails', async () => {
+        mockDeleteRejectedObject.mockResolvedValue('failed');
+        mockRestoreFromS3.mockResolvedValue(rejected(objectKey));
+        await expect(restoreImpl(state, false)).resolves.toBeUndefined();
+        expect(mockSetFailed).not.toHaveBeenCalled();
+      });
+
+      it('deletes before the step fails on fail-on-cache-miss', async () => {
+        inputs.set(Inputs.FailOnCacheMiss, 'true');
+        mockRestoreFromS3.mockResolvedValue(rejected(objectKey));
+        await restoreImpl(state, false);
+        expect(mockDeleteRejectedObject).toHaveBeenCalledWith(
+          tier,
+          rejectedObject,
+          'Linux-npm-abc'
+        );
+        expect(mockSetFailed).toHaveBeenCalledWith(expect.stringContaining('fail-on-cache-miss'));
+      });
+
+      it('deletes before the step fails in strict dual-cache mode', async () => {
+        inputs.set(Inputs.DualCache, 'true');
+        inputs.set(Inputs.DualCacheStrict, 'true');
+        mockRestoreFromS3.mockResolvedValue(rejected(objectKey));
+        await restoreImpl(state, false);
+        expect(mockDeleteRejectedObject).toHaveBeenCalledWith(
+          tier,
+          rejectedObject,
+          'Linux-npm-abc'
+        );
+        expect(mockSetFailed).toHaveBeenCalled();
+      });
+
+      it('does not delete with read-only: true, and says why', async () => {
+        inputs.set(Inputs.ReadOnly, 'true');
+        mockRestoreFromS3.mockResolvedValue(rejected(objectKey));
+        await restoreImpl(state, false);
+        expect(mockDeleteRejectedObject).not.toHaveBeenCalled();
+        expect(mockCoreInfo).toHaveBeenCalledWith(
+          'delete-corrupt-cache does not delete: read-only is true.'
+        );
+        expect(outputs.get('cache-hit')).toBe('false');
+      });
+
+      it('does not delete when ACTIONS_CACHE_MODE does not permit writes', async () => {
+        restoreEnv = setEnv({ ACTIONS_CACHE_MODE: 'read' });
+        mockRestoreFromS3.mockResolvedValue(rejected(objectKey));
+        await restoreImpl(state, false);
+        expect(mockDeleteRejectedObject).not.toHaveBeenCalled();
+        expect(mockCoreInfo).toHaveBeenCalledWith(
+          "delete-corrupt-cache does not delete: ACTIONS_CACHE_MODE is 'read', which does not permit writes."
+        );
+      });
+
+      it('also deletes in the restore sub-action, which keeps no state', async () => {
+        mockRestoreFromS3.mockResolvedValue(rejected(objectKey));
+        await runRestoreOnly(false);
+        expect(mockDeleteRejectedObject).toHaveBeenCalledWith(
+          tier,
+          rejectedObject,
+          'Linux-npm-abc'
+        );
+      });
+    });
+
+    it('records the object and fails the step in strict dual-cache mode', async () => {
+      // The action skips its post step after a failed restore, so no replacement follows there.
+      inputs.set(Inputs.DualCache, 'true');
+      inputs.set(Inputs.DualCacheStrict, 'true');
+      mockRestoreFromS3.mockResolvedValue(rejected(objectKey));
+      await restoreImpl(state, false);
+      expect(mockSetFailed).toHaveBeenCalledWith(
+        expect.stringContaining('Restoring from s3 failed: Integrity check failed')
+      );
+      expect(mockRestoreFromGitHub).not.toHaveBeenCalled();
+      expect(state.getState(State.CacheS3RejectedKey)).toBe(stored);
+    });
+  });
+
   it('keeps the actions/cache text for a true miss', async () => {
     await restoreImpl(state, false);
     expect(mockCoreInfo).toHaveBeenCalledWith(
       'Cache not found for input keys: Linux-npm-abc, Linux-npm-'
+    );
+  });
+
+  it('names the bucket, the provider and the refs after the miss line', async () => {
+    await restoreImpl(state, false);
+    const lines = mockCoreInfo.mock.calls.map(([line]) => line);
+    const miss = lines.indexOf('Cache not found for input keys: Linux-npm-abc, Linux-npm-');
+    expect(lines[miss + 1]).toBe(
+      'Searched s3://ci-cache (provider seaweedfs) under refs/heads/feature-x, then refs/heads/main. Set explain: true to list each candidate.'
+    );
+  });
+
+  it('names GitHub Actions Cache in the searched line, and drops the explain hint when explain is on', async () => {
+    inputs.set(Inputs.UseFallback, 'true');
+    inputs.set(Inputs.Explain, 'true');
+    await restoreImpl(state, false);
+    expect(mockCoreInfo).toHaveBeenCalledWith(
+      'Searched s3://ci-cache (provider seaweedfs) under refs/heads/feature-x, then refs/heads/main, and GitHub Actions Cache.'
+    );
+  });
+
+  it('gives each restore warning the step title and puts the tier error in the summary', async () => {
+    mockRestoreFromS3.mockResolvedValue(failure('HTTP 403 Forbidden'));
+    await restoreImpl(state, false);
+    expect(mockWarningTitle).toHaveBeenCalledWith('Cloud cache restore');
+    expect(mockWriteRestoreSummary).toHaveBeenCalledTimes(1);
+    expect(mockWriteRestoreSummary).toHaveBeenCalledWith(
+      expect.objectContaining({
+        matchedKey: undefined,
+        errors: ['Restoring from s3 failed, so it counts as a cache miss: HTTP 403 Forbidden'],
+      })
+    );
+    expect(mockCoreInfo).not.toHaveBeenCalledWith(expect.stringContaining('Searched s3://'));
+  });
+
+  it('keeps the S3 error in the summary of a GitHub fallback hit', async () => {
+    inputs.set(Inputs.UseFallback, 'true');
+    mockRestoreFromS3.mockResolvedValue(failure('HTTP 403 Forbidden'));
+    mockRestoreFromGitHub.mockResolvedValue(githubHit('Linux-npm-abc', true));
+    await restoreImpl(state, false);
+    expect(mockWriteRestoreSummary).toHaveBeenCalledWith(
+      expect.objectContaining({
+        matchedKey: 'Linux-npm-abc',
+        cacheHit: true,
+        source: 'github',
+        errors: ['Restoring from s3 failed, so it counts as a cache miss: HTTP 403 Forbidden'],
+      })
+    );
+  });
+
+  it('writes one summary when fail-on-cache-miss fails the step after a miss', async () => {
+    inputs.set(Inputs.FailOnCacheMiss, 'true');
+    await restoreImpl(state, false);
+    expect(mockSetFailed).toHaveBeenCalled();
+    expect(mockWriteRestoreSummary).toHaveBeenCalledTimes(1);
+    // The row is the miss. The catch block writes no second row.
+    expect(mockWriteRestoreSummary).toHaveBeenCalledWith(expect.objectContaining({ errors: [] }));
+    expect(mockWriteRestoreSummary.mock.calls[0]?.[0]).not.toHaveProperty('failed');
+  });
+
+  it('writes the summary with the error when a strict tier error fails the step', async () => {
+    inputs.set(Inputs.DualCache, 'true');
+    inputs.set(Inputs.DualCacheStrict, 'true');
+    mockRestoreFromS3.mockResolvedValue(failure('AccessDenied'));
+    await restoreImpl(state, false);
+    expect(mockWriteRestoreSummary).toHaveBeenCalledWith(
+      expect.objectContaining({
+        failed: true,
+        cacheHit: false,
+        source: 'none',
+        errors: ['Restoring from s3 failed: AccessDenied'],
+      })
     );
   });
 
@@ -287,6 +551,15 @@ describe('restoreImpl', () => {
     expect(state.values.has(State.CacheS3ExactHit)).toBe(false);
   });
 
+  it('treats a rejected S3 restore as an error and still asks GitHub when use-fallback is set', async () => {
+    inputs.set(Inputs.UseFallback, 'true');
+    mockRestoreFromS3.mockRejectedValue(new Error('ENOSPC: no space left on device'));
+    mockRestoreFromGitHub.mockResolvedValue(githubHit('Linux-npm-abc', true));
+    await expect(restoreImpl(state, false)).resolves.toBe('Linux-npm-abc');
+    expect(mockSetFailed).not.toHaveBeenCalled();
+    expect(outputs.get('cache-hit-source')).toBe('github');
+  });
+
   it('fails when S3 cannot be set up and no other tier can serve the restore', async () => {
     mockBuildS3Tier.mockRejectedValue(new Error('Bucket name is required.'));
     await restoreImpl(state, false);
@@ -303,6 +576,21 @@ describe('restoreImpl', () => {
     );
     expect(mockRestoreFromS3).not.toHaveBeenCalled();
     expect(mockSetFailed).not.toHaveBeenCalled();
+  });
+
+  it('names the S3 setup failure in the last log line when the fallback then misses', async () => {
+    inputs.set(Inputs.UseFallback, 'true');
+    mockBuildS3Tier.mockRejectedValue(new Error('Bucket name is required.'));
+    await restoreImpl(state, false);
+    expect(mockCoreInfo).toHaveBeenCalledWith(
+      'No cache restored: the s3 tier failed (see the warning above). Keys searched: Linux-npm-abc, Linux-npm-'
+    );
+    expect(mockCoreInfo).not.toHaveBeenCalledWith(expect.stringContaining('Cache not found'));
+    expect(mockWriteRestoreSummary).toHaveBeenCalledWith(
+      expect.objectContaining({
+        errors: ['S3 client initialization failed: Bucket name is required.'],
+      })
+    );
   });
 
   it('stops at an S3 hit in s3-first dual-cache mode', async () => {
@@ -358,7 +646,14 @@ describe('restoreImpl', () => {
     expect(mockSetFailed).toHaveBeenCalledWith(
       'Input required and not supplied: key. Set key and path, or set preset.'
     );
-    expect(mockWriteRestoreSummary).not.toHaveBeenCalled();
+    // The step threw, and the summary still shows the row and the error.
+    expect(mockWriteRestoreSummary).toHaveBeenCalledTimes(1);
+    expect(mockWriteRestoreSummary).toHaveBeenCalledWith(
+      expect.objectContaining({
+        failed: true,
+        errors: ['Input required and not supplied: key. Set key and path, or set preset.'],
+      })
+    );
   });
 
   it('fails when the path input is missing and no preset is set', async () => {
@@ -724,7 +1019,7 @@ describe('restoreImpl', () => {
 
     await restoreImpl(state, false);
 
-    expect(mockHostMetricsFields).toHaveBeenCalledWith('zstd', 'eu-west-1');
+    expect(mockHostMetricsFields).toHaveBeenCalledWith('zstd', 'eu-west-1', 'restore');
     expect(mockEmitMetrics.mock.calls[0][0]).toEqual(
       expect.objectContaining({ step: 'restore', platform: 'bitbucket', outcome: 'miss' })
     );
@@ -735,6 +1030,6 @@ describe('restoreImpl', () => {
 
     await restoreImpl(state, false);
 
-    expect(mockHostMetricsFields).toHaveBeenLastCalledWith(undefined, undefined);
+    expect(mockHostMetricsFields).toHaveBeenLastCalledWith(undefined, undefined, 'restore');
   });
 });

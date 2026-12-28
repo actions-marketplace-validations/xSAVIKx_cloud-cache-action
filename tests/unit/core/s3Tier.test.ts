@@ -13,7 +13,7 @@ import { computeCacheVersion } from '../../../src/core/version';
 import type { StorageContext } from '../../../src/storage/client';
 import type { CacheObjectMetadata, ObjectStreamResult } from '../../../src/storage/operations';
 import type { PartDownloadOptions } from '../../../src/storage/parallelDownload';
-import { makeTempDir, removeDir } from '../../support/tempTree';
+import { makeTempDir, removeDir, setEnv } from '../../support/tempTree';
 
 const mockWarning = jest.fn<(message: string) => void>();
 const mockCreateStorageContext = jest.fn<(options: { maxAttempts: number }) => StorageContext>();
@@ -26,7 +26,9 @@ const mockCreateArchive =
       archivePath: string,
       entries: readonly string[],
       compression: CompressionConfig,
-      workspace: string
+      workspace: string,
+      level?: number,
+      windowLog?: number
     ) => Promise<{ sha256: string }>
   >();
 const mockExtractArchive =
@@ -69,6 +71,8 @@ const mockUploadFile =
     ) => Promise<{ size: number; etag?: string }>
   >();
 const mockSha256File = jest.fn<(filePath: string) => Promise<string>>();
+const mockDeleteObject =
+  jest.fn<(client: S3Client, bucket: string, key: string, ifMatch?: string) => Promise<void>>();
 const mockReplaceObjectMetadata =
   jest.fn<
     (
@@ -210,6 +214,7 @@ jest.unstable_mockModule('../../../src/storage/operations', () => ({
   replaceObjectMetadata: mockReplaceObjectMetadata,
   putObjectTags: mockPutObjectTags,
   getObjectTags: mockGetObjectTags,
+  deleteObject: mockDeleteObject,
 }));
 const mockDownloadFileInParts =
   jest.fn<
@@ -244,8 +249,17 @@ jest.unstable_mockModule('../../../src/archive/checksum', () => ({
   createSha256Tap: () => mockCreateSha256Tap(),
 }));
 
-const { buildS3Tier, findS3Match, listCandidates, restoreFromS3, saveToS3, usableMemory } =
-  await import('../../../src/core/s3Tier');
+const {
+  buildS3Tier,
+  capUploadPartSize,
+  deleteRejectedObject,
+  findS3Match,
+  listCandidates,
+  restoreFromS3,
+  saveToS3,
+  usableMemory,
+  windowMemory,
+} = await import('../../../src/core/s3Tier');
 const { buildExplainReport } = await import('../../../src/core/explain');
 type S3Tier = Awaited<ReturnType<typeof buildS3Tier>>;
 
@@ -271,6 +285,11 @@ const templateFor = (scopedToRef: boolean) =>
     archiveFilename: 'cache.tar.zst',
     env: {},
   });
+const MiB = 1024 * 1024;
+const GiB = 1024 * MiB;
+/** The info lines about a zstd window fallback. */
+const windowLines = () =>
+  mockInfo.mock.calls.filter(([line]) => String(line).includes('zstd --long=27'));
 const tier = (overrides: Partial<S3Tier> = {}): S3Tier => ({
   storage,
   template: templateFor(true),
@@ -286,6 +305,7 @@ const tier = (overrides: Partial<S3Tier> = {}): S3Tier => ({
   tags: [],
   // A fixed budget, so that the auto tuning tests do not depend on the memory of the host.
   memory: () => 16 * 1024 * 1024 * 1024,
+  windowMemory: () => 16 * 1024 * 1024 * 1024,
   ...overrides,
 });
 
@@ -589,6 +609,34 @@ describe('restoreFromS3', () => {
     expect(fs.existsSync(path.dirname(target))).toBe(false);
   });
 
+  it('returns an error when the temporary directory cannot be created', async () => {
+    put(FEATURE, 'k', 1);
+    const root = makeTempDir('restore-missing-tmp');
+    const restoreEnv = setEnv({ RUNNER_TEMP: path.join(root, 'missing') });
+    try {
+      const outcome = await restoreFromS3(tier(), 'k', [], false);
+      expect(outcome.kind === 'error' && outcome.error.message).toContain('ENOENT');
+      expect(mockDownloadFile).not.toHaveBeenCalled();
+    } finally {
+      restoreEnv();
+      removeDir(root);
+    }
+  });
+
+  it('downloads under RUNNER_TEMP on GitHub when it is set', async () => {
+    put(FEATURE, 'k', 1);
+    const root = makeTempDir('restore-runner-temp');
+    const restoreEnv = setEnv({ RUNNER_TEMP: root });
+    try {
+      await restoreFromS3(tier(), 'k', [], false);
+      const target = mockDownloadFile.mock.calls[0][3];
+      expect(path.dirname(path.dirname(target))).toBe(root);
+    } finally {
+      restoreEnv();
+      removeDir(root);
+    }
+  });
+
   it('returns a download failure as an error without extracting', async () => {
     put(FEATURE, 'k', 1);
     mockDownloadFile.mockRejectedValue(new Error('connection reset by peer'));
@@ -643,8 +691,37 @@ describe('restoreFromS3', () => {
         error: new Error(
           `Integrity check failed for s3://bucket/${objectKey}: expected sha256 expected-hash, got actual-hash`
         ),
+        rejected: { objectKey, etag: '"k"' },
       });
       expect(mockExtractArchive).not.toHaveBeenCalled();
+    });
+
+    it('names no object to replace when a restore-key match fails the check', async () => {
+      // The object belongs to another key. This job saves only its primary key, so it never
+      // replaces that object.
+      put(FEATURE, 'k-old', 1);
+      mockDownloadFile.mockResolvedValue({ metadata: { 'cloud-cache-sha256': 'expected-hash' } });
+      mockSha256File.mockResolvedValue('actual-hash');
+      const outcome = await restoreFromS3(tier(), 'k-new', ['k-'], false);
+      expect(outcome.kind === 'error' && outcome.error.message).toContain('Integrity check failed');
+      expect(outcome).not.toHaveProperty('rejected');
+    });
+
+    it('names no object to replace when the lookup gave no ETag to pin it', async () => {
+      const objectKey = put(FEATURE, 'k', 1);
+      mockCheckObjectExists.mockResolvedValueOnce({ key: objectKey, size: 101 });
+      mockDownloadFile.mockResolvedValue({ metadata: { 'cloud-cache-sha256': 'expected-hash' } });
+      mockSha256File.mockResolvedValue('actual-hash');
+      const outcome = await restoreFromS3(tier(), 'k', [], false);
+      expect(outcome.kind).toBe('error');
+      expect(outcome).not.toHaveProperty('rejected');
+    });
+
+    it('names no object to replace for an error that is not an integrity failure', async () => {
+      put(FEATURE, 'k', 1);
+      mockDownloadFile.mockRejectedValue(new Error('socket hang up'));
+      const outcome = await restoreFromS3(tier(), 'k', [], false);
+      expect(outcome).toEqual({ kind: 'error', error: new Error('socket hang up') });
     });
 
     it('skips verification and logs a debug line when the object carries no checksum metadata', async () => {
@@ -737,7 +814,421 @@ const preconditionFailed = () =>
     $metadata: { httpStatusCode: 412 },
   });
 
+describe('deleteRejectedObject', () => {
+  // The delete removes the object from the in-memory bucket, and honours If-Match as AWS does.
+  beforeEach(() => {
+    mockDeleteObject.mockImplementation(async (_client, _bucket, key, ifMatch) => {
+      const found = objects.get(key);
+      if (ifMatch !== undefined && found?.etag !== ifMatch) {
+        throw preconditionFailed();
+      }
+      objects.delete(key);
+    });
+  });
+  const providerTier = (provider: string, endpoint?: string) =>
+    tier({
+      storage: {
+        ...storage,
+        providerConfig: { provider, region: 'us-east-1', forcePathStyle: false, endpoint },
+      } as StorageContext,
+    });
+  const awsTier = () => providerTier('aws');
+  const accessDenied = () =>
+    Object.assign(new Error('Access Denied'), {
+      name: 'AccessDenied',
+      $metadata: { httpStatusCode: 403 },
+    });
+  /** Changes the object after the HEAD of the delete step: the next HEAD answers, then a write. */
+  const writeAfterHead = (objectKey: string): void => {
+    mockCheckObjectExists.mockImplementationOnce(async (_client, _bucket, key) => {
+      const found = objects.get(key)!;
+      const head = { key, ...found };
+      objects.set(objectKey, { ...found, etag: '"written-after-head"' });
+      return head;
+    });
+  };
+
+  describe('on AWS S3 and RustFS, with a HEAD compare and If-Match on the delete', () => {
+    it.each(['aws', 'rustfs'])(
+      '%s: deletes the object while it has the rejected ETag',
+      async (provider) => {
+        const objectKey = put(FEATURE, 'k', 1);
+        await expect(
+          deleteRejectedObject(providerTier(provider), { objectKey, etag: '"k"' }, 'k')
+        ).resolves.toBe('deleted');
+        expect(objects.has(objectKey)).toBe(false);
+        expect(mockCheckObjectExists).toHaveBeenCalledWith(storage.client, 'bucket', objectKey);
+        expect(mockDeleteObject).toHaveBeenCalledWith(storage.client, 'bucket', objectKey, '"k"');
+        expect(mockInfo).toHaveBeenCalledWith(
+          `Deleted s3://bucket/${objectKey}, because it failed the integrity check (delete-corrupt-cache).`
+        );
+      }
+    );
+
+    it('keeps an object that changed before the HEAD, and sends no delete', async () => {
+      const objectKey = put(FEATURE, 'k', 1);
+      objects.set(objectKey, { ...objects.get(objectKey)!, etag: '"good"' });
+      await expect(deleteRejectedObject(awsTier(), { objectKey, etag: '"k"' }, 'k')).resolves.toBe(
+        'changed'
+      );
+      expect(objects.get(objectKey)?.etag).toBe('"good"');
+      expect(mockDeleteObject).not.toHaveBeenCalled();
+      expect(mockWarning).not.toHaveBeenCalled();
+    });
+
+    it('keeps an object written after the HEAD, on the 412, without a warning', async () => {
+      const objectKey = put(FEATURE, 'k', 1);
+      writeAfterHead(objectKey);
+      await expect(deleteRejectedObject(awsTier(), { objectKey, etag: '"k"' }, 'k')).resolves.toBe(
+        'changed'
+      );
+      expect(objects.get(objectKey)?.etag).toBe('"written-after-head"');
+      expect(mockWarning).not.toHaveBeenCalled();
+    });
+
+    it('does the HEAD compare also for provider aws with a custom endpoint', async () => {
+      // A server that ignores If-Match must still not delete a changed object.
+      const objectKey = put(FEATURE, 'k', 1);
+      objects.set(objectKey, { ...objects.get(objectKey)!, etag: '"good"' });
+      mockDeleteObject.mockImplementation(async (_client, _bucket, key) => {
+        objects.delete(key);
+      });
+      await expect(
+        deleteRejectedObject(
+          providerTier('aws', 'https://s3.example.test'),
+          { objectKey, etag: '"k"' },
+          'k'
+        )
+      ).resolves.toBe('changed');
+      expect(objects.get(objectKey)?.etag).toBe('"good"');
+      expect(mockDeleteObject).not.toHaveBeenCalled();
+    });
+
+    it('only warns, and names the permission, when the delete is denied', async () => {
+      const objectKey = put(FEATURE, 'k', 1);
+      mockDeleteObject.mockRejectedValue(accessDenied());
+      await expect(deleteRejectedObject(awsTier(), { objectKey, etag: '"k"' }, 'k')).resolves.toBe(
+        'failed'
+      );
+      expect(objects.has(objectKey)).toBe(true);
+      expect(mockWarning).toHaveBeenCalledWith(
+        `Could not delete s3://bucket/${objectKey}, which failed the integrity check: Access Denied. Grant s3:DeleteObject on the cache keys, or set delete-corrupt-cache: false.`
+      );
+    });
+
+    it('only warns when the server refuses the conditional delete with a 501', async () => {
+      const objectKey = put(FEATURE, 'k', 1);
+      mockDeleteObject.mockRejectedValue(
+        Object.assign(new Error('Not Implemented'), {
+          name: 'NotImplemented',
+          $metadata: { httpStatusCode: 501 },
+        })
+      );
+      await expect(deleteRejectedObject(awsTier(), { objectKey, etag: '"k"' }, 'k')).resolves.toBe(
+        'failed'
+      );
+      expect(objects.has(objectKey)).toBe(true);
+      expect(mockWarning).toHaveBeenCalledWith(
+        `Could not delete s3://bucket/${objectKey}, which failed the integrity check: Not Implemented. The object stays.`
+      );
+    });
+
+    it('logs an info line, not a warning, when the delete answers 404', async () => {
+      const objectKey = put(FEATURE, 'k', 1);
+      mockDeleteObject.mockRejectedValue(
+        Object.assign(new Error('The specified key does not exist.'), {
+          name: 'NoSuchKey',
+          $metadata: { httpStatusCode: 404 },
+        })
+      );
+      await expect(deleteRejectedObject(awsTier(), { objectKey, etag: '"k"' }, 'k')).resolves.toBe(
+        'gone'
+      );
+      expect(mockWarning).not.toHaveBeenCalled();
+      expect(mockInfo).toHaveBeenCalledWith(
+        `s3://bucket/${objectKey} is already gone, so delete-corrupt-cache has nothing to delete.`
+      );
+    });
+  });
+
+  describe('on other providers, with the HEAD compare only', () => {
+    it('deletes the object without If-Match when the HEAD shows the rejected ETag', async () => {
+      const objectKey = put(FEATURE, 'k', 1);
+      await expect(deleteRejectedObject(tier(), { objectKey, etag: '"k"' }, 'k')).resolves.toBe(
+        'deleted'
+      );
+      expect(objects.has(objectKey)).toBe(false);
+      expect(mockCheckObjectExists).toHaveBeenCalledWith(storage.client, 'bucket', objectKey);
+      expect(mockDeleteObject).toHaveBeenCalledWith(storage.client, 'bucket', objectKey, undefined);
+    });
+
+    it('keeps an object with another ETag, and sends no delete', async () => {
+      const objectKey = put(FEATURE, 'k', 1);
+      objects.set(objectKey, { ...objects.get(objectKey)!, etag: '"good"' });
+      await expect(deleteRejectedObject(tier(), { objectKey, etag: '"k"' }, 'k')).resolves.toBe(
+        'changed'
+      );
+      expect(objects.get(objectKey)?.etag).toBe('"good"');
+      expect(mockDeleteObject).not.toHaveBeenCalled();
+    });
+
+    it('keeps an object whose HEAD gives no ETag, and sends no delete', async () => {
+      const objectKey = put(FEATURE, 'k', 1);
+      mockCheckObjectExists.mockResolvedValueOnce({ key: objectKey, size: 101 });
+      await expect(deleteRejectedObject(tier(), { objectKey, etag: '"k"' }, 'k')).resolves.toBe(
+        'changed'
+      );
+      expect(mockDeleteObject).not.toHaveBeenCalled();
+    });
+
+    it('logs an info line, not a warning, and sends no delete when the object is gone', async () => {
+      const objectKey = `octo/app/refs%2Fheads%2Ffeature/k/${VERSION}/cache.tar.zst`;
+      await expect(deleteRejectedObject(tier(), { objectKey, etag: '"k"' }, 'k')).resolves.toBe(
+        'gone'
+      );
+      expect(mockDeleteObject).not.toHaveBeenCalled();
+      expect(mockWarning).not.toHaveBeenCalled();
+    });
+
+    it('only warns, and names the permission, when the delete is denied', async () => {
+      const objectKey = put(FEATURE, 'k', 1);
+      mockDeleteObject.mockRejectedValue(accessDenied());
+      await expect(deleteRejectedObject(tier(), { objectKey, etag: '"k"' }, 'k')).resolves.toBe(
+        'failed'
+      );
+      expect(objects.has(objectKey)).toBe(true);
+      expect(mockWarning).toHaveBeenCalledWith(expect.stringContaining('Grant s3:DeleteObject'));
+    });
+
+    it('only warns when the HEAD fails', async () => {
+      const objectKey = put(FEATURE, 'k', 1);
+      mockCheckObjectExists.mockRejectedValueOnce(new Error('socket hang up'));
+      await expect(deleteRejectedObject(tier(), { objectKey, etag: '"k"' }, 'k')).resolves.toBe(
+        'failed'
+      );
+      expect(objects.has(objectKey)).toBe(true);
+      expect(mockDeleteObject).not.toHaveBeenCalled();
+      expect(mockWarning).toHaveBeenCalledWith(expect.stringContaining('socket hang up'));
+    });
+  });
+
+  describe('the ref scope', () => {
+    it.each(['aws', 'seaweedfs'])(
+      '%s: never deletes an exact match on a fallback ref, and says why',
+      async (provider) => {
+        const objectKey = put(MAIN, 'k', 1);
+        await expect(
+          deleteRejectedObject(providerTier(provider), { objectKey, etag: '"k"' }, 'k')
+        ).resolves.toBe('other-ref');
+        expect(objects.has(objectKey)).toBe(true);
+        expect(mockCheckObjectExists).not.toHaveBeenCalled();
+        expect(mockDeleteObject).not.toHaveBeenCalled();
+        expect(mockInfo).toHaveBeenCalledWith(
+          `delete-corrupt-cache keeps s3://bucket/${objectKey}: it is not the object of the primary key under the ref of this job, for example a match on a fallback ref.`
+        );
+      }
+    );
+
+    it('never deletes the object of another key under the same ref', async () => {
+      const objectKey = put(FEATURE, 'other', 1);
+      await expect(deleteRejectedObject(tier(), { objectKey, etag: '"other"' }, 'k')).resolves.toBe(
+        'other-ref'
+      );
+      expect(objects.has(objectKey)).toBe(true);
+    });
+  });
+});
+
 describe('saveToS3', () => {
+  describe('replacing an object that failed the integrity check', () => {
+    // The upload writes to the in-memory bucket, so a test can read what the bucket holds.
+    const uploadsToBucket = (etag = '"new"'): void => {
+      mockUploadFile.mockImplementation(async (_client, _bucket, key) => {
+        objects.set(key, { size: 2048, lastModified: new Date(), etag });
+        return { size: 2048, etag };
+      });
+    };
+    const rejectedAt = (objectKey: string, etag = '"k"') => ({ rejected: { objectKey, etag } });
+
+    it('replaces the rejected object when it still has the rejected ETag', async () => {
+      const objectKey = put(FEATURE, 'k', 1);
+      uploadsToBucket();
+      const outcome = await saveToS3(tier(), 'k', ['node_modules'], rejectedAt(objectKey));
+      expect(outcome).toMatchObject({
+        kind: 'saved',
+        s3: { objectKey, etag: '"new"' },
+        replaced: true,
+      });
+      expect(objects.get(objectKey)?.etag).toBe('"new"');
+      const [, , , , , options] = mockUploadFile.mock.calls[0];
+      expect(options).toMatchObject({ metadata: { 'cloud-cache-sha256': 'archive-sha256' } });
+      expect(options?.ifNoneMatch).toBeUndefined();
+      expect(mockInfo).toHaveBeenCalledWith(
+        `Replacing s3://bucket/${objectKey}, because it failed the integrity check in the restore of this job.`
+      );
+    });
+
+    it('keeps the object, and uploads nothing, when another job replaced it after the restore', async () => {
+      const objectKey = put(FEATURE, 'k', 1);
+      objects.set(objectKey, { ...objects.get(objectKey)!, etag: '"good"' });
+      const outcome = await saveToS3(tier(), 'k', ['node_modules'], rejectedAt(objectKey));
+      expect(outcome).toEqual({
+        kind: 'exists',
+        s3: { objectKey, size: 101, etag: '"good"' },
+      });
+      expect(objects.get(objectKey)?.etag).toBe('"good"');
+      expect(mockUploadFile).not.toHaveBeenCalled();
+    });
+
+    it('does not replace again on a second save with the same rejected object', async () => {
+      // The CLI case: two saves read one state file.
+      const objectKey = put(FEATURE, 'k', 1);
+      uploadsToBucket('"first"');
+      await saveToS3(tier(), 'k', ['node_modules'], rejectedAt(objectKey));
+      uploadsToBucket('"second"');
+      const outcome = await saveToS3(tier(), 'k', ['node_modules'], rejectedAt(objectKey));
+      expect(outcome.kind).toBe('exists');
+      expect(objects.get(objectKey)?.etag).toBe('"first"');
+      expect(mockUploadFile).toHaveBeenCalledTimes(1);
+    });
+
+    it('uses the normal conditional create when the rejected object is gone', async () => {
+      const objectKey = `octo/app/refs%2Fheads%2Ffeature/k/${VERSION}/cache.tar.zst`;
+      uploadsToBucket();
+      const outcome = await saveToS3(tier(), 'k', ['node_modules'], rejectedAt(objectKey));
+      expect(outcome.kind).toBe('saved');
+      expect(outcome).not.toHaveProperty('replaced');
+      const [, , , , , options] = mockUploadFile.mock.calls[0];
+      expect(options?.ifNoneMatch).toBe('*');
+    });
+
+    it('keeps a good object when the rejected object has another key', async () => {
+      const goodKey = put(FEATURE, 'k', 1);
+      const otherKey = put(MAIN, 'k', 1);
+      const outcome = await saveToS3(tier(), 'k', ['node_modules'], rejectedAt(otherKey));
+      expect(outcome).toEqual({
+        kind: 'exists',
+        s3: { objectKey: goodKey, size: 101, etag: '"k"' },
+      });
+      expect(objects.get(otherKey)?.etag).toBe('"k"');
+      expect(mockUploadFile).not.toHaveBeenCalled();
+    });
+
+    it('keeps a good object when no object was rejected', async () => {
+      const objectKey = put(FEATURE, 'k', 1);
+      const outcome = await saveToS3(tier(), 'k', ['node_modules'], {});
+      expect(outcome.kind).toBe('exists');
+      expect(objects.get(objectKey)?.etag).toBe('"k"');
+      expect(mockCreateArchive).not.toHaveBeenCalled();
+      expect(mockUploadFile).not.toHaveBeenCalled();
+    });
+
+    it('keeps the object when the server reports no ETag, because nothing can prove it is the rejected one', async () => {
+      const objectKey = put(FEATURE, 'k', 1);
+      mockCheckObjectExists.mockResolvedValueOnce({ key: objectKey, size: 101 });
+      const outcome = await saveToS3(tier(), 'k', ['node_modules'], rejectedAt(objectKey));
+      expect(outcome.kind).toBe('exists');
+      expect(mockUploadFile).not.toHaveBeenCalled();
+    });
+
+    it('replaces without a condition on a server that does not support conditional writes', async () => {
+      const objectKey = put(FEATURE, 'k', 1);
+      storage.conditionalWriteUnsupported = true;
+      uploadsToBucket();
+      const outcome = await saveToS3(tier(), 'k', ['node_modules'], rejectedAt(objectKey));
+      expect(outcome).toMatchObject({ kind: 'saved', replaced: true });
+      expect(objects.get(objectKey)?.etag).toBe('"new"');
+      expect(mockUploadFile).toHaveBeenCalledTimes(1);
+      expect(mockUploadFile.mock.calls[0][5]?.ifNoneMatch).toBeUndefined();
+    });
+
+    it('returns a failed replacement upload as an error outcome, and the object stays', async () => {
+      const objectKey = put(FEATURE, 'k', 1);
+      mockUploadFile.mockRejectedValue(new Error('Access Denied'));
+      const outcome = await saveToS3(tier(), 'k', ['node_modules'], rejectedAt(objectKey));
+      expect(outcome).toEqual({ kind: 'error', error: new Error('Access Denied') });
+      expect(objects.get(objectKey)?.etag).toBe('"k"');
+    });
+
+    it('streams over the rejected object without If-None-Match, and attaches the checksum by a guarded copy', async () => {
+      const objectKey = put(FEATURE, 'k', 1);
+      mockSpawnArchiveCommand.mockImplementation(() => makeFakeChild());
+      mockWaitForExit.mockImplementation(async (c) => {
+        c.stdout.end(Buffer.from('streamed-archive-bytes'));
+        return 0;
+      });
+      mockCreateStreamUpload.mockImplementation((_client, _bucket, _key, body) => ({
+        done: jest.fn(async () => {
+          for await (const _chunk of body as Readable) {
+            // Drain the body, as the real upload does.
+          }
+          return { ETag: '"streamed"' };
+        }),
+        abort: jest.fn(async () => undefined),
+      }));
+      const outcome = await saveToS3(
+        tier({ streaming: true }),
+        'k',
+        ['node_modules'],
+        rejectedAt(objectKey)
+      );
+      expect(outcome).toMatchObject({ kind: 'saved', s3: { objectKey }, replaced: true });
+      const options = mockCreateStreamUpload.mock.calls[0][5];
+      expect(options?.ifNoneMatch).toBeUndefined();
+      expect(mockPutObjectTags).not.toHaveBeenCalled();
+      expect(mockReplaceObjectMetadata).toHaveBeenCalledWith(
+        storage.client,
+        'bucket',
+        objectKey,
+        {
+          'cloud-cache-sha256': crypto
+            .createHash('sha256')
+            .update('streamed-archive-bytes')
+            .digest('hex'),
+        },
+        { ifMatch: '"streamed"' }
+      );
+    });
+
+    it('keeps the replace in the file-mode retry after a streamed upload rejects tagging', async () => {
+      // Without the replace in that retry, the retry sends If-None-Match, gets 412 and keeps the
+      // bad object.
+      const objectKey = put(FEATURE, 'k', 1);
+      mockSpawnArchiveCommand.mockImplementation(() => makeFakeChild());
+      mockWaitForExit.mockImplementation(async (c) => {
+        c.stdout.end(Buffer.from('archive-body'));
+        return 0;
+      });
+      mockCreateStreamUpload.mockReturnValue({
+        done: jest.fn(async () => {
+          throw Object.assign(new Error('NotImplemented'), {
+            name: 'NotImplemented',
+            $metadata: { httpStatusCode: 501 },
+          });
+        }),
+        abort: jest.fn(async () => undefined),
+      });
+      mockUploadFile.mockImplementation(async (_client, _bucket, key, _source, _transfer, opts) => {
+        if (opts?.ifNoneMatch === '*' && objects.has(key)) {
+          throw preconditionFailed();
+        }
+        objects.set(key, { size: 2048, lastModified: new Date(), etag: '"new"' });
+        return { size: 2048, etag: '"new"' };
+      });
+
+      const outcome = await saveToS3(
+        tier({ streaming: true, tags: [{ Key: 'a', Value: 'b' }] }),
+        'k',
+        ['node_modules'],
+        rejectedAt(objectKey)
+      );
+
+      expect(outcome).toMatchObject({ kind: 'saved', replaced: true });
+      expect(objects.get(objectKey)?.etag).toBe('"new"');
+      expect(mockUploadFile.mock.calls[0][5]?.ifNoneMatch).toBeUndefined();
+    });
+  });
+
   it('does not archive when the object already exists', async () => {
     const objectKey = put(FEATURE, 'k', 1);
     await expect(saveToS3(tier(), 'k', ['node_modules'])).resolves.toEqual({
@@ -824,6 +1315,58 @@ describe('saveToS3', () => {
       },
       ifNoneMatch: '*',
     });
+  });
+
+  it('compresses with the 1 GiB zstd window when the memory is enough, without a log line', async () => {
+    await saveToS3(tier({ windowMemory: () => 16 * GiB }), 'k', ['node_modules']);
+    expect(mockCreateArchive.mock.calls[0][5]).toBe(30);
+    expect(mockInfo).not.toHaveBeenCalledWith(expect.stringContaining('--long=27'));
+  });
+
+  it('falls back to the 128 MiB zstd window when the memory is too low, with one log line', async () => {
+    await saveToS3(tier({ windowMemory: () => 1 * GiB }), 'k', ['node_modules']);
+    expect(mockCreateArchive.mock.calls[0][5]).toBe(27);
+    expect(windowLines()).toEqual([
+      [
+        'Memory is 1.00 GB, less than the 1.50 GB that zstd --long=30 needs. This save uses zstd --long=27. The archive can be larger, and it restores in the same way.',
+      ],
+    ]);
+  });
+
+  // macOS: os.freemem() counts only the free pages, so a 7 GiB runner can report 300 MiB free.
+  // The window follows the total memory, so the low free memory does not change it.
+  it('keeps the 1 GiB window on a darwin runner with low free memory and normal total memory', async () => {
+    const platform = Object.getOwnPropertyDescriptor(process, 'platform');
+    Object.defineProperty(process, 'platform', { value: 'darwin' });
+    try {
+      await saveToS3(
+        tier({ memory: () => 300 * MiB, windowMemory: () => windowMemory(7 * GiB, 0) }),
+        'k',
+        ['node_modules']
+      );
+    } finally {
+      if (platform) {
+        Object.defineProperty(process, 'platform', platform);
+      }
+    }
+    expect(mockCreateArchive.mock.calls[0][5]).toBe(30);
+    expect(windowLines()).toEqual([]);
+  });
+
+  it('does not take the zstd window from the free memory that transfer tuning reads', async () => {
+    // No windowMemory: the default reads the total memory of this host, which is above 1.5 GiB.
+    await saveToS3(tier({ memory: () => 300 * MiB, windowMemory: undefined }), 'k', [
+      'node_modules',
+    ]);
+    expect(mockCreateArchive.mock.calls[0][5]).toBe(30);
+  });
+
+  it('sets no zstd window for a gzip save', async () => {
+    await saveToS3(tier({ compression: gzip, windowMemory: () => 1024 * 1024 }), 'k', [
+      'node_modules',
+    ]);
+    expect(mockCreateArchive.mock.calls[0][5]).toBeUndefined();
+    expect(mockInfo).not.toHaveBeenCalledWith(expect.stringContaining('--long'));
   });
 
   it('sends the If-None-Match condition on the first upload of a tier', async () => {
@@ -1135,6 +1678,7 @@ describe('buildS3Tier', () => {
     restoreKeys: [],
     lookupOnly: false,
     failOnCacheMiss: false,
+    deleteCorruptCache: false,
     readOnly: false,
     enableCrossOsArchive: false,
     uploadChunkSize: undefined,
@@ -1199,6 +1743,43 @@ describe('buildS3Tier', () => {
     expect(built.template.objectKey(FEATURE, 'k')).toBe(
       `octo/app/refs%2Fheads%2Ffeature/k/${VERSION}/cache.tar.zst`
     );
+  });
+
+  it('caps the upload part size at the provider limit', async () => {
+    mockCreateStorageContext.mockReturnValue({
+      ...storage,
+      providerConfig: {
+        ...storage.providerConfig,
+        provider: 'aws-emulator',
+        maxPartSize: 16 * 1024 * 1024,
+      },
+    } as StorageContext);
+    expect((await buildS3Tier(config, env)).upload.partSize).toBe(16 * 1024 * 1024);
+  });
+
+  it('warns about a capped upload-chunk-size only in a step that uploads', async () => {
+    mockCreateStorageContext.mockReturnValue({
+      ...storage,
+      providerConfig: {
+        ...storage.providerConfig,
+        provider: 'aws-emulator',
+        maxPartSize: 16 * 1024 * 1024,
+      },
+    } as StorageContext);
+    const explicit = {
+      ...config,
+      uploadChunkSize: 32 * 1024 * 1024,
+      explicitTransfer: { ...config.explicitTransfer, uploadChunkSize: true },
+    };
+    const capWarning = expect.stringContaining('accepts in one request');
+
+    expect((await buildS3Tier(explicit, env)).upload.partSize).toBe(16 * 1024 * 1024);
+    expect(mockWarning).not.toHaveBeenCalledWith(capWarning);
+
+    expect((await buildS3Tier(explicit, env, { uploads: true })).upload.partSize).toBe(
+      16 * 1024 * 1024
+    );
+    expect(mockWarning).toHaveBeenCalledWith(capWarning);
   });
 
   it('sets the tuning only for transfer-tuning: auto', async () => {
@@ -1266,6 +1847,34 @@ describe('buildS3Tier', () => {
   it('surfaces pattern warnings', async () => {
     await buildS3Tier({ ...config, s3KeyPattern: '${key}/${archive_filename}' }, env);
     expect(mockWarning).toHaveBeenCalledTimes(2);
+  });
+
+  it('warns when ${ref} shares a path segment with ${key}', async () => {
+    await buildS3Tier(
+      {
+        ...config,
+        s3KeyPattern: '${GITHUB_REPOSITORY}/${ref}-${key}/${version}/${archive_filename}',
+      },
+      env
+    );
+    expect(mockWarning).toHaveBeenCalledTimes(1);
+    expect(mockWarning).toHaveBeenCalledWith(expect.stringContaining('${ref}'));
+  });
+
+  it.each([
+    ['without ${archive_filename}', '${GITHUB_REPOSITORY}/${ref}-${key}/${version}'],
+    [
+      'with ${GITHUB_REPOSITORY} in a shared segment',
+      '${GITHUB_REPOSITORY}-x/${ref}-${key}/${version}/${archive_filename}',
+    ],
+  ])('warns about a shared ${ref} segment %s', async (_name, pattern) => {
+    await buildS3Tier({ ...config, s3KeyPattern: pattern }, env);
+    expect(mockWarning).toHaveBeenCalledWith(expect.stringContaining('${ref}'));
+  });
+
+  it('does not warn about a shared segment when the pattern keeps ${ref} apart', async () => {
+    await buildS3Tier(config, env);
+    expect(mockWarning).not.toHaveBeenCalled();
   });
 
   it('rejects a pattern without ${key}', async () => {
@@ -1355,7 +1964,12 @@ describe('saveToS3 streaming', () => {
     expect(command.tool).toBe('/usr/bin/tar');
     expect(stdio).toEqual(['ignore', 'pipe', 'pipe']);
     const [plan] = mockBuildCreateCommands.mock.calls[0];
-    expect(plan).toMatchObject({ archivePath: '-', workspace: '/ws', compression: 'zstd' });
+    expect(plan).toMatchObject({
+      archivePath: '-',
+      workspace: '/ws',
+      compression: 'zstd',
+      windowLog: 30,
+    });
 
     const call = mockCreateStreamUpload.mock.calls[0];
     expect(call[1]).toBe('bucket');
@@ -1753,6 +2367,62 @@ describe('saveToS3 streaming', () => {
       metadata: { 'cloud-cache-sha256': 'archive-sha256' },
       ifNoneMatch: '*',
     });
+  });
+
+  it('passes the 128 MiB zstd window to the streaming plan when the memory is too low', async () => {
+    mockSpawnArchiveCommand.mockImplementation(() => makeFakeChild());
+    mockWaitForExit.mockImplementation(async (c) => {
+      c.stdout.end(Buffer.from('archive-body'));
+      return 0;
+    });
+    mockCreateStreamUpload.mockImplementation((_client, _bucket, _key, body) => ({
+      done: jest.fn(async () => {
+        for await (const _chunk of body as Readable) {
+          // Drain it, as the real Upload does.
+        }
+        return { ETag: '"streamed"' };
+      }),
+      abort: jest.fn(async () => undefined),
+    }));
+
+    await saveToS3(tier({ streaming: true, windowMemory: () => 1 * GiB }), 'k', ['node_modules']);
+
+    const [plan] = mockBuildCreateCommands.mock.calls[0];
+    expect(plan).toMatchObject({ archivePath: '-', windowLog: 27 });
+    expect(windowLines()).toHaveLength(1);
+  });
+
+  it('uses the same zstd window, and logs it once, when a streamed save falls back to a file', async () => {
+    mockSpawnArchiveCommand.mockImplementation(() => makeFakeChild());
+    mockWaitForExit.mockImplementation(async (c) => {
+      c.stdout.end(Buffer.from('archive-body'));
+      return 0;
+    });
+    mockCreateStreamUpload.mockImplementation((_client, _bucket, _key, body) => ({
+      done: jest.fn(async () => {
+        for await (const _chunk of body as Readable) {
+          // Drain it, as the real Upload does before sending the conditional write.
+        }
+        throw conditionalConflict();
+      }),
+      abort: jest.fn(async () => undefined),
+    }));
+    // The memory changes after the first read: a second read would pick the other window.
+    const memory = jest
+      .fn<() => number>()
+      .mockReturnValueOnce(1 * GiB)
+      .mockReturnValue(16 * GiB);
+
+    const outcome = await saveToS3(tier({ streaming: true, windowMemory: memory }), 'k', [
+      'node_modules',
+    ]);
+
+    expect(outcome).toMatchObject({ kind: 'saved' });
+    expect(memory).toHaveBeenCalledTimes(1);
+    expect(mockBuildCreateCommands.mock.calls[0][0]).toMatchObject({ windowLog: 27 });
+    expect(mockCreateArchive).toHaveBeenCalledTimes(1);
+    expect(mockCreateArchive.mock.calls[0][5]).toBe(27);
+    expect(windowLines()).toHaveLength(1);
   });
 
   it('does not retry again when the file-mode fallback after a streamed 409 conflicts too', async () => {
@@ -2331,6 +3001,47 @@ describe('saveToS3 streaming failure timing', () => {
   }, 20_000);
 });
 
+describe('windowMemory', () => {
+  it('is the total memory without a container limit, as on macOS', () => {
+    // A darwin runner: 7 GiB total, no cgroup limit. The free memory is not an input.
+    expect(windowMemory(7 * GiB, 0)).toBe(7 * GiB);
+  });
+
+  it('is the container limit when it is lower than the total memory', () => {
+    expect(windowMemory(16 * GiB, 1 * GiB)).toBe(1 * GiB);
+  });
+
+  it('ignores a "no limit" value that is larger than the total memory', () => {
+    expect(windowMemory(8 * GiB, Number.MAX_SAFE_INTEGER)).toBe(8 * GiB);
+  });
+});
+
+describe('capUploadPartSize', () => {
+  const MiB = 1024 * 1024;
+  const emulator = { provider: 'aws-emulator', maxPartSize: 16 * MiB } as const;
+
+  it('keeps the part size for a provider with no limit', () => {
+    expect(capUploadPartSize(64 * MiB, { provider: 'aws' })).toBe(64 * MiB);
+  });
+
+  it('keeps a part size at or below the limit', () => {
+    expect(capUploadPartSize(16 * MiB, emulator, true)).toBe(16 * MiB);
+    expect(mockWarning).not.toHaveBeenCalled();
+  });
+
+  it('caps the default part size with no warning', () => {
+    expect(capUploadPartSize(64 * MiB, emulator)).toBe(16 * MiB);
+    expect(mockWarning).not.toHaveBeenCalled();
+  });
+
+  it('caps an upload-chunk-size that the workflow set, with a warning', () => {
+    expect(capUploadPartSize(32 * MiB, emulator, true)).toBe(16 * MiB);
+    expect(mockWarning).toHaveBeenCalledWith(
+      expect.stringContaining('provider "aws-emulator" accepts in one request')
+    );
+  });
+});
+
 describe('usableMemory', () => {
   const GiB = 1024 * 1024 * 1024;
   it('uses the free memory without a container limit', () => {
@@ -2450,6 +3161,27 @@ describe('restoreFromS3 parallel download', () => {
     expect(options).toMatchObject({ partSize: 16 * MiB, concurrency: 5 });
   });
 
+  it('counts the tuned download concurrency from an explicit download-chunk-size', async () => {
+    large();
+    mockDownloadFileInParts.mockResolvedValue({
+      metadata: { 'cloud-cache-sha256': 'good-hash' },
+      parts: 20,
+    });
+    mockSha256File.mockResolvedValue('good-hash');
+    await restoreFromS3(
+      tier({
+        download: { concurrency: 8, partSize: MiB },
+        tuning: { ...noExplicit, downloadChunkSize: true },
+      }),
+      'k',
+      [],
+      false
+    );
+    const [, , , , options] = mockDownloadFileInParts.mock.calls[0];
+    // 20 MiB + 1 byte in 1 MiB parts is 21 parts, so the 16 at a time of the rule.
+    expect(options).toMatchObject({ partSize: MiB, concurrency: 16 });
+  });
+
   it('uses the tier settings, with no tuning line, when both download inputs are set', async () => {
     large();
     mockDownloadFileInParts.mockResolvedValue({
@@ -2507,6 +3239,21 @@ describe('restoreFromS3 parallel download', () => {
     expect(settings).toEqual({ concurrency: 32, partSize: 16 * MiB });
   });
 
+  it('caps a tuned upload part at the largest request the provider accepts', async () => {
+    mockGetArchiveSize.mockReturnValue(512 * MiB);
+    const emulator = {
+      ...storage,
+      providerConfig: {
+        ...storage.providerConfig,
+        provider: 'aws-emulator',
+        maxPartSize: 16 * MiB,
+      },
+    } as StorageContext;
+    await saveToS3(tier({ storage: emulator, tuning: noExplicit }), 'k', ['node_modules']);
+    const [, , , , settings] = mockUploadFile.mock.calls[0];
+    expect(settings).toMatchObject({ partSize: 16 * MiB });
+  });
+
   it('uses one request for an object no larger than a tuned part', async () => {
     put(FEATURE, 'k', 1);
     const outcome = await restoreFromS3(tier({ tuning: noExplicit }), 'k', [], false);
@@ -2535,6 +3282,247 @@ describe('restoreFromS3 parallel download', () => {
     const [, , , , settings] = mockUploadFile.mock.calls[0];
     expect(settings).toEqual({ concurrency: 8, partSize: 64 * MiB });
     expect(mockInfo).not.toHaveBeenCalledWith(expect.stringContaining('Transfer tuning'));
+  });
+
+  describe('the 10,000-part limit of a file-mode upload', () => {
+    const partLimitWarning = (): string[] =>
+      mockWarning.mock.calls.map(([m]) => m).filter((m) => m.includes('10,000 parts'));
+
+    it('raises a set upload-chunk-size with fixed tuning, with one warning', async () => {
+      mockGetArchiveSize.mockReturnValue(60 * 1024 * MiB);
+      await saveToS3(
+        tier({ upload: { concurrency: 8, partSize: 5 * MiB }, uploadChunkSizeSet: true }),
+        'k',
+        ['node_modules']
+      );
+      const [, , , , settings] = mockUploadFile.mock.calls[0];
+      expect(settings).toEqual({ concurrency: 8, partSize: 7 * MiB });
+      expect(partLimitWarning()).toEqual([
+        'Input "upload-chunk-size" is 5.00 MB, so the 60.00 GB archive needs more than 10,000 parts, the S3 limit; using 7.00 MB.',
+      ]);
+    });
+
+    it('raises a set upload-chunk-size with auto tuning, with one warning', async () => {
+      mockGetArchiveSize.mockReturnValue(60 * 1024 * MiB);
+      await saveToS3(
+        tier({
+          upload: { concurrency: 8, partSize: 5 * MiB },
+          uploadChunkSizeSet: true,
+          tuning: { ...noExplicit, uploadChunkSize: true },
+        }),
+        'k',
+        ['node_modules']
+      );
+      const [, , , , settings] = mockUploadFile.mock.calls[0];
+      expect(settings).toEqual({ concurrency: 16, partSize: 7 * MiB });
+      expect(partLimitWarning()).toEqual([
+        'Input "upload-chunk-size" is 5.00 MB, so the 60.00 GB archive needs more than 10,000 parts, the S3 limit; using 7.00 MB.',
+      ]);
+      expect(mockInfo).toHaveBeenCalledWith(
+        'Transfer tuning: auto selected 16 x 7 MiB (raised from the set 5 MiB) for the upload of 60.0 GiB'
+      );
+    });
+
+    it('raises the default part size, with a warning that names no input', async () => {
+      mockGetArchiveSize.mockReturnValue(700 * 1024 * MiB);
+      await saveToS3(tier(), 'k', ['node_modules']);
+      const [, , , , settings] = mockUploadFile.mock.calls[0];
+      expect(settings).toEqual({ concurrency: 8, partSize: 72 * MiB });
+      expect(partLimitWarning()).toEqual([
+        'The upload part size is 64.00 MB, so the 700.00 GB archive needs more than 10,000 parts, the S3 limit; using 72.00 MB.',
+      ]);
+    });
+
+    it('keeps a part size that is large enough, with no warning', async () => {
+      mockGetArchiveSize.mockReturnValue(40 * 1024 * MiB);
+      await saveToS3(
+        tier({ upload: { concurrency: 8, partSize: 5 * MiB }, uploadChunkSizeSet: true }),
+        'k',
+        ['node_modules']
+      );
+      const [, , , , settings] = mockUploadFile.mock.calls[0];
+      expect(settings).toEqual({ concurrency: 8, partSize: 5 * MiB });
+      expect(partLimitWarning()).toEqual([]);
+    });
+
+    it('does not warn when auto tuning raises a part size that is not set', async () => {
+      mockGetArchiveSize.mockReturnValue(2048 * 1024 * MiB);
+      await saveToS3(tier({ tuning: noExplicit }), 'k', ['node_modules']);
+      const [, , , , settings] = mockUploadFile.mock.calls[0];
+      expect(settings).toMatchObject({ partSize: 210 * MiB });
+      expect(partLimitWarning()).toEqual([]);
+    });
+
+    it('fails before the upload when the provider part limit is too small', async () => {
+      mockGetArchiveSize.mockReturnValue(200 * 1024 * MiB);
+      const capped = {
+        ...storage,
+        providerConfig: { ...storage.providerConfig, maxPartSize: 16 * MiB },
+      } as StorageContext;
+      const outcome = await saveToS3(
+        tier({ storage: capped, upload: { concurrency: 8, partSize: 16 * MiB } }),
+        'k',
+        ['node_modules']
+      );
+      expect(outcome).toMatchObject({ kind: 'error' });
+      expect((outcome as { error: Error }).error.message).toBe(
+        'The 200.00 GB archive needs upload parts of at least 20.48 MB to stay within the S3 limit of 10,000 parts, but provider "seaweedfs" accepts at most 16.00 MB in one part. The save stops before the upload.'
+      );
+      expect(mockUploadFile).not.toHaveBeenCalled();
+    });
+
+    it('keeps the provider part limit when it is large enough', async () => {
+      mockGetArchiveSize.mockReturnValue(100 * 1024 * MiB);
+      const capped = {
+        ...storage,
+        providerConfig: { ...storage.providerConfig, maxPartSize: 16 * MiB },
+      } as StorageContext;
+      await saveToS3(
+        tier({ storage: capped, upload: { concurrency: 8, partSize: 16 * MiB } }),
+        'k',
+        ['node_modules']
+      );
+      const [, , , , settings] = mockUploadFile.mock.calls[0];
+      expect(settings).toEqual({ concurrency: 8, partSize: 16 * MiB });
+    });
+
+    const inBudget = (settings: { concurrency: number; partSize: number }, budget: number) =>
+      (settings.concurrency + 1) * settings.partSize <= budget;
+
+    it('lowers the concurrency of a raise in fixed mode to the memory budget: 100 GiB', async () => {
+      mockGetArchiveSize.mockReturnValue(100 * 1024 * MiB);
+      await saveToS3(
+        tier({
+          upload: { concurrency: 32, partSize: 5 * MiB },
+          uploadChunkSizeSet: true,
+          memory: () => 512 * MiB,
+        }),
+        'k',
+        ['node_modules']
+      );
+      const [, , , , settings] = mockUploadFile.mock.calls[0];
+      // 128 MiB budget / 11 MiB parts = 11 parts, one of them read ahead.
+      expect(settings).toEqual({ concurrency: 10, partSize: 11 * MiB });
+      expect(
+        inBudget(settings as unknown as { concurrency: number; partSize: number }, 128 * MiB)
+      ).toBe(true);
+      expect(partLimitWarning()).toEqual([
+        'Input "upload-chunk-size" is 5.00 MB, so the 100.00 GB archive needs more than 10,000 parts, the S3 limit; using 11.00 MB, 10 at a time instead of 32 to stay within the 128.00 MB memory budget.',
+      ]);
+    });
+
+    it('lowers the concurrency of a raise in fixed mode to the memory budget: 1 TiB', async () => {
+      mockGetArchiveSize.mockReturnValue(1024 * 1024 * MiB);
+      await saveToS3(tier({ upload: { concurrency: 32, partSize: 64 * MiB } }), 'k', [
+        'node_modules',
+      ]);
+      const [, , , , settings] = mockUploadFile.mock.calls[0];
+      // 1 GiB budget / 105 MiB parts = 9 parts, one of them read ahead.
+      expect(settings).toEqual({ concurrency: 8, partSize: 105 * MiB });
+      expect(
+        inBudget(settings as unknown as { concurrency: number; partSize: number }, 1024 * MiB)
+      ).toBe(true);
+      expect(partLimitWarning()).toEqual([
+        'The upload part size is 64.00 MB, so the 1.00 TB archive needs more than 10,000 parts, the S3 limit; using 105.00 MB, 8 at a time instead of 32 to stay within the 1.00 GB memory budget.',
+      ]);
+    });
+
+    it('lowers a set concurrency when auto raises the part size: 2 TiB', async () => {
+      mockGetArchiveSize.mockReturnValue(2048 * 1024 * MiB);
+      await saveToS3(
+        tier({
+          upload: { concurrency: 32, partSize: 64 * MiB },
+          tuning: { ...noExplicit, uploadConcurrency: true },
+        }),
+        'k',
+        ['node_modules']
+      );
+      const [, , , , settings] = mockUploadFile.mock.calls[0];
+      // 1 GiB budget / 210 MiB parts = 4 parts, one of them read ahead.
+      expect(settings).toEqual({ concurrency: 3, partSize: 210 * MiB });
+      expect(
+        inBudget(settings as unknown as { concurrency: number; partSize: number }, 1024 * MiB)
+      ).toBe(true);
+      expect(mockInfo).toHaveBeenCalledWith(
+        'Transfer tuning: auto selected 3 (lowered from the set 32) x 210 MiB for the upload of 2048.0 GiB'
+      );
+      expect(partLimitWarning()).toEqual([
+        'The upload part size is 32.00 MB, so the 2.00 TB archive needs more than 10,000 parts, the S3 limit; using 210.00 MB, 3 at a time instead of 32 to stay within the 1.00 GB memory budget.',
+      ]);
+    });
+
+    it('keeps a set concurrency in auto when no raise is needed', async () => {
+      mockGetArchiveSize.mockReturnValue(2 * 1024 * MiB);
+      await saveToS3(
+        tier({
+          upload: { concurrency: 32, partSize: 64 * MiB },
+          tuning: { ...noExplicit, uploadConcurrency: true },
+        }),
+        'k',
+        ['node_modules']
+      );
+      expect(mockUploadFile.mock.calls[0][4]).toEqual({ concurrency: 32, partSize: 32 * MiB });
+      expect(partLimitWarning()).toEqual([]);
+    });
+
+    it('keeps exactly 10,000 parts, and raises for one byte more', async () => {
+      const set = { upload: { concurrency: 8, partSize: 5 * MiB }, uploadChunkSizeSet: true };
+      mockGetArchiveSize.mockReturnValue(10_000 * 5 * MiB);
+      await saveToS3(tier(set), 'k', ['node_modules']);
+      expect(mockUploadFile.mock.calls[0][4]).toEqual({ concurrency: 8, partSize: 5 * MiB });
+      expect(partLimitWarning()).toEqual([]);
+
+      mockGetArchiveSize.mockReturnValue(10_000 * 5 * MiB + 1);
+      await saveToS3(tier(set), 'k', ['node_modules']);
+      expect(mockUploadFile.mock.calls[1][4]).toEqual({ concurrency: 8, partSize: 6 * MiB });
+      expect(partLimitWarning()).toHaveLength(1);
+    });
+
+    it('fails before the upload above the 5 GiB part limit of S3', async () => {
+      mockGetArchiveSize.mockReturnValue(50 * 1024 * 1024 * MiB);
+      const outcome = await saveToS3(tier(), 'k', ['node_modules']);
+      expect((outcome as { error: Error }).error.message).toBe(
+        'The 50.00 TB archive needs upload parts of at least 5.12 GB to stay within the S3 limit of 10,000 parts, but S3 accepts at most 5.00 GB in one part. The save stops before the upload.'
+      );
+      expect(mockUploadFile).not.toHaveBeenCalled();
+    });
+
+    it('uses a provider limit that is not whole MiB when the limit fits', async () => {
+      mockGetArchiveSize.mockReturnValue(159_000_000_000);
+      const capped = {
+        ...storage,
+        providerConfig: { ...storage.providerConfig, maxPartSize: 16_000_000 },
+      } as StorageContext;
+      await saveToS3(
+        tier({ storage: capped, upload: { concurrency: 8, partSize: 8 * MiB } }),
+        'k',
+        ['node_modules']
+      );
+      // 15,900,000-byte parts fit; 16 MiB, the whole-MiB value, is above the limit.
+      expect(mockUploadFile.mock.calls[0][4]).toEqual({ concurrency: 8, partSize: 16_000_000 });
+    });
+
+    it('does not change a streaming upload, which has no size', async () => {
+      mockSpawnArchiveCommand.mockImplementation(() => makeFakeChild());
+      mockWaitForExit.mockImplementation(async (c) => {
+        c.stdout.end(Buffer.from('archive-body'));
+        return 0;
+      });
+      await saveToS3(
+        tier({
+          streaming: true,
+          upload: { concurrency: 8, partSize: 5 * MiB },
+          uploadChunkSizeSet: true,
+        }),
+        'k',
+        ['node_modules']
+      );
+      expect(mockCreateStreamUpload.mock.calls[0][4]).toEqual({
+        concurrency: 8,
+        partSize: 5 * MiB,
+      });
+      expect(partLimitWarning()).toEqual([]);
+    });
   });
 
   it('falls back to one request, with an info line, when the server ignores Range', async () => {
@@ -2721,6 +3709,7 @@ describe('restoreFromS3 streaming', () => {
     expect(message).toContain(`Integrity check failed for s3://bucket/${objectKey}`);
     expect(message).toContain('expected sha256 expected-hash');
     expect(message).toContain('files may already have been extracted');
+    expect(outcome).toHaveProperty('rejected', { objectKey, etag: '"k"' });
   });
 
   it('skips verification when the object carries no checksum metadata', async () => {

@@ -36,8 +36,10 @@ bucket:
 fs.configure -locationPrefix=/buckets/ci-cache/ -ttl=30d -apply
 ```
 
-The TTL applies to files that are written after you set it. The Cloud Cache Action test suite
-does not test this setting. To delete old caches on a schedule, you can also use the
+The TTL applies to files that are written after you set it. A file that was written before keeps
+no TTL. Checked on 2026-10-30 with SeaweedFS 4.46 and `-ttl=1m`: after two minutes, a GET of an
+object written after the change returned `NoSuchKey`, and an object written before the change
+stayed. To delete old caches on a schedule, you can also use the
 [`prune` sub-action](../guide/pruning.md).
 
 ### 3. Volume compaction and vacuuming
@@ -89,6 +91,10 @@ Save your credentials in **Settings** > **Secrets and variables** > **Actions** 
 
 ## Workflow example
 
+The general examples in these docs use the secret names `S3_ACCESS_KEY` and `S3_SECRET_KEY`.
+This page uses `SEAWEED_ACCESS_KEY` and `SEAWEED_SECRET_KEY` for the same two values. The secret
+names in your repository and the secret names in your workflow must be the same.
+
 ```yaml
 - name: Cache dependencies using SeaweedFS
   uses: xSAVIKx/cloud-cache-action@v1
@@ -98,7 +104,7 @@ Save your credentials in **Settings** > **Secrets and variables** > **Actions** 
     provider: seaweedfs
     access-key: ${{ secrets.SEAWEED_ACCESS_KEY }}
     secret-key: ${{ secrets.SEAWEED_SECRET_KEY }}
-    key: ${{ runner.os }}-build-${{ hashFiles('**/lock') }}
+    key: ${{ runner.os }}-build-${{ hashFiles('**/package-lock.json') }}
     restore-keys: |
       ${{ runner.os }}-build-
     path: build/
@@ -126,5 +132,5 @@ When the container runs:
 
 - **Checksums**: for this provider, the action sends request checksums only when S3 requires them, because many S3-compatible services reject the CRC checksums recent AWS SDKs send by default. Nothing to configure.
 - **Concurrent saves**: SeaweedFS enforces the conditional create (`If-None-Match`). See [Safe Concurrent Saves](../guide/storage.md#safe-concurrent-saves).
-- **Expiry**: the action never deletes caches. Add a lifecycle rule that expires objects after 30–60 days so old caches do not accumulate.
-- **Incomplete uploads**: SeaweedFS 4.46 lists incomplete multipart uploads without an `Initiated` time (measured on 2026-10-21). The `prune` input `abort-uploads-older-than-hours` therefore cannot find their age, aborts none, and logs a warning with the count. See [Pruning](../guide/pruning.md).
+- **Expiry**: the action does not expire caches. Add a lifecycle rule that expires objects after 30–60 days so old caches do not accumulate.
+- **Incomplete uploads**: SeaweedFS 4.56 lists incomplete multipart uploads with an `Initiated` time (measured on 2026-12-11), so the `prune` input `abort-uploads-older-than-hours` aborts the stale ones. SeaweedFS 4.46 listed them without that time (measured on 2026-10-21). Prune then cannot find their age, aborts none, and logs a warning with the count. See [Pruning](../guide/pruning.md).

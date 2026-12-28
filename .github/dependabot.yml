@@ -7,19 +7,33 @@ updates:
     open-pull-requests-limit: 5
     ignore:
       # TypeScript 7 is a native compiler and has no JavaScript compiler API.
-      # ts-jest declares the peer range "typescript >=4.3 <7".
       # typescript-eslint declares the peer range "typescript >=4.8.4 <6.1.0".
-      # Remove this rule when both tools support TypeScript 7.
+      # Remove this rule when typescript-eslint supports TypeScript 7.
       - dependency-name: 'typescript'
         update-types:
           - 'version-update:semver-major'
+    # Runtime dependencies are bundled into dist/, so their PRs also need a dist rebuild
+    # (npm ci && npm run build, then commit dist/). Dev dependencies do not change dist/. Two
+    # groups keep a red runtime PR from blocking the dev-only updates.
     groups:
-      npm-minor-patch:
+      npm-runtime:
+        dependency-type: 'production'
         patterns:
           - '*'
         update-types:
           - 'minor'
           - 'patch'
+      npm-dev:
+        dependency-type: 'development'
+        patterns:
+          - '*'
+        update-types:
+          - 'minor'
+          - 'patch'
+    # Wait before a new version gets a PR. The registry often removes a bad release in this time.
+    # Security updates do not wait.
+    cooldown:
+      default-days: 7
     commit-message:
       prefix: 'deps'
 
@@ -34,5 +48,17 @@ updates:
         update-types:
           - 'minor'
           - 'patch'
+    cooldown:
+      default-days: 7
+    commit-message:
+      prefix: 'ci'
+
+  # Keeps the image tags and digests in docker-compose.test.yml current.
+  - package-ecosystem: 'docker-compose'
+    directory: '/'
+    schedule:
+      interval: 'weekly'
+    cooldown:
+      default-days: 7
     commit-message:
       prefix: 'ci'

@@ -11,7 +11,10 @@ job needs. It holds the one full set of policies. The provider pages link here.
 
 Anyone who can write to the cache bucket can change what a later restore extracts. A restore
 unpacks the archive on the runner, and the next steps then run code from it. Treat write access to
-the bucket as write access to every job that restores from it.
+the bucket as write access to every job that restores from it. The restore extracts archive
+members with absolute paths allowed, so a member can write to any path that the runner user can
+write to, not only to `path`. With `streaming: true`, the action hashes the archive while it
+extracts it, so the action finds a checksum mismatch only after the extraction.
 
 The action reduces the risk in three ways:
 
@@ -32,8 +35,9 @@ any ref in it. Use the policies below to limit what each credential can do.
 ## Pull requests from forks
 
 GitHub does not give repository secrets to a workflow that a fork pull request starts. The action
-then has no credentials, and the S3 tier cannot connect. Use the GitHub cache tier for these runs,
-or accept a cache miss.
+then has no credentials, and the S3 tier cannot connect. Use the GitHub cache tier for these runs
+(`dual-cache: true` or `use-fallback: true`), or accept a cache miss. See
+[Fork and Dependabot pull requests get no S3 cache](./migration.md#fork-and-dependabot-pull-requests-get-no-s3-cache).
 
 > [!WARNING]
 > Do not use `pull_request_target` to restore a cache in a job that runs code from the pull
@@ -57,7 +61,7 @@ restores the cache and never saves. Only a trusted job on the default branch sav
     access-key: ${{ secrets.CACHE_READ_ACCESS_KEY }}
     secret-key: ${{ secrets.CACHE_READ_SECRET_KEY }}
     read-only: true
-    key: ${{ runner.os }}-build-${{ hashFiles('**/lock') }}
+    key: ${{ runner.os }}-build-${{ hashFiles('**/package-lock.json') }}
     path: node_modules
 ```
 
@@ -85,7 +89,7 @@ sends the call.
 | `CopyObject`                                                                  | `s3:GetObject` and `s3:PutObject` (and `s3:PutObjectTagging` per AWS for the copied tags) | Save: the fallback that writes the checksum metadata after a streamed save                                                     |
 | `AbortMultipartUpload`                                                        | `s3:AbortMultipartUpload`                                                                 | Save, when an upload fails or stops. Also `prune` with `abort-uploads-older-than-hours`                                        |
 | `ListMultipartUploads`                                                        | `s3:ListBucketMultipartUploads`                                                           | `prune` with `abort-uploads-older-than-hours`                                                                                  |
-| `DeleteObject`                                                                | `s3:DeleteObject`                                                                         | `prune` only, when it is not a dry run                                                                                         |
+| `DeleteObject` | `s3:DeleteObject` | `prune` when it is not a dry run. Also a restore with `delete-corrupt-cache: true`, for an object that fails the integrity check |
 
 The action never sends `ListParts`, so `s3:ListMultipartUploadParts` is not needed. The checksum
 tag calls are optional: if a provider or a policy refuses them, the save falls back to the copy and
@@ -94,8 +98,8 @@ check.
 
 A restore needs `s3:ListBucket`, `s3:GetObject` and `s3:GetObjectTagging`. A save needs
 `s3:ListBucket`, `s3:GetObject`, `s3:PutObject`, `s3:PutObjectTagging`, `s3:AbortMultipartUpload`.
-Only `prune` needs `s3:DeleteObject` and `s3:ListBucketMultipartUploads`. Give `prune` its own
-credential.
+Only `prune` needs `s3:ListBucketMultipartUploads`. Only `prune` and the optional
+`delete-corrupt-cache` input need `s3:DeleteObject`. Give `prune` its own credential.
 
 When S3 refuses a call with `403`, the warning names the call, the object, the HTTP status and the
 policy action from this table. A `403` on `HeadObject` has no response body, so the warning cannot
@@ -182,6 +186,24 @@ Use this policy for pull request jobs together with `read-only: true`.
 > are sensitive, use a dedicated bucket for this repository. This guide did not measure this
 > behaviour on AWS.
 
+### Optional: `delete-corrupt-cache`
+
+The restore input `delete-corrupt-cache: true` deletes an object of the exact primary key that
+fails the integrity check (see [How Caches Are Stored](./storage.md#deleting-an-object-that-failed-the-check)).
+Only for this input, add `s3:DeleteObject` to the object statement of the restore credential:
+
+```json
+{
+  "Sid": "DeleteCorruptRepositoryObjects",
+  "Effect": "Allow",
+  "Action": "s3:DeleteObject",
+  "Resource": "arn:aws:s3:::my-actions-cache-bucket/my-org/my-repo/*"
+}
+```
+
+Without this permission, the delete fails with `403`. The restore then logs a warning that names
+`s3:DeleteObject`, and the job continues.
+
 ### Prune policy
 
 Attach this policy to the credential of the [prune](./pruning.md) workflow. Prune lists, deletes,
@@ -250,6 +272,8 @@ example one bucket for the cache of a single repository, if you need a hard boun
 
 The Cloudflare page lists no narrower group than **Object Read & Write**. This guide therefore
 assumes that a token which saves can also delete. Keep the read-write token out of pull request jobs.
+With `delete-corrupt-cache: true`, the restore needs the **Object Read & Write** group. A restore
+with **Object Read only** logs a warning and does not delete.
 
 Checked on 2026-10-20: [Cloudflare R2 API tokens](https://developers.cloudflare.com/r2/api/tokens/).
 
@@ -281,6 +305,8 @@ and `prune` all list objects, and a lookup of a missing key can fail. Use two bi
      prune, create a custom role without `storage.objects.delete`. Do not use only **Storage Object
      Creator**. It has no `storage.objects.get`, so the existence check of a save fails.
    - Read-only job: **Storage Object Viewer** (`roles/storage.objectViewer`).
+   - `delete-corrupt-cache: true` needs `storage.objects.delete`. **Storage Object User** has it.
+     A custom role without it makes the restore log a warning and not delete.
 2. An unconditioned binding that grants `storage.objects.list` on the bucket, for example a custom
    role that holds only that permission. This binding shows the object names of the whole bucket,
    including other repositories. It does not give read access to their contents. Use a dedicated
@@ -332,7 +358,8 @@ bucket name and prefix changed. The example below uses the bucket `ci-cache` and
 ```
 
 For a read-only or prune credential, use the same actions as in the AWS sections. Add `s3:DeleteObject`
-for prune.
+for prune. Add `s3:DeleteObject` to the object statement also when a restore uses
+`delete-corrupt-cache: true`.
 
 RustFS 1.0.0 is tested with this policy on a live server. It enforces the `s3:prefix` condition,
 returns `404` for a `HeadObject` on a missing key, and allows the save, restore and tag calls in

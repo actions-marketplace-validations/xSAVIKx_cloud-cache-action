@@ -2,6 +2,7 @@ import {
   S3Client,
   AbortMultipartUploadCommand,
   CopyObjectCommand,
+  DeleteObjectCommand,
   HeadObjectCommand,
   GetObjectCommand,
   GetObjectTaggingCommand,
@@ -55,6 +56,20 @@ export async function checkObjectExists(
     }
     throw err;
   }
+}
+
+/**
+ * Deletes one object. With `ifMatch`, the server deletes it only while it has that ETag, and
+ * answers 412 otherwise. Send `ifMatch` only to a provider that evaluates it on a delete (see
+ * `supportsConditionalDelete`).
+ */
+export async function deleteObject(
+  client: S3Client,
+  bucket: string,
+  key: string,
+  ifMatch?: string
+): Promise<void> {
+  await client.send(new DeleteObjectCommand({ Bucket: bucket, Key: key, IfMatch: ifMatch }));
 }
 
 /** Lists every object under `prefix`, following continuation tokens, in the order S3 lists them. */
@@ -183,6 +198,31 @@ function resolveQueueSize(transfer?: UploadTransfer): number {
   return Math.max(1, transfer?.concurrency ?? Defaults.DefaultUploadConcurrency);
 }
 
+/** The Node default read size for a file stream. A smaller read is not useful. */
+const MIN_UPLOAD_READ_SIZE = 64 * 1024;
+/** A read larger than this gave almost no more speed in the local benchmark, but more memory. */
+const MAX_UPLOAD_READ_SIZE = 8 * 1024 * 1024;
+/** One part takes this many reads. */
+const READS_PER_PART = 16;
+
+/**
+ * The read size for the archive file in a file-mode upload: 1/16 of the part size, from 64 KiB
+ * to 8 MiB. The Node default of 64 KiB needs 16384 reads for 1 GiB. On a busy host, each read
+ * waits for the libuv thread pool and for the event loop, and the reads then limit the upload.
+ *
+ * The read size is not the part size, because of how lib-storage cuts parts from a stream. It
+ * cuts a part only when it holds more than one part of data. It then copies the reads into one
+ * buffer, and the part is a view of that buffer. Each part in flight thus holds `partSize` plus
+ * one read. A read of `partSize` would make each part hold two parts of memory. With 1/16, the
+ * memory that `transferTuning.ts` budgets as `(concurrency + 1) * partSize` grows by 1/16.
+ */
+export function uploadReadSize(partSize: number): number {
+  return Math.min(
+    MAX_UPLOAD_READ_SIZE,
+    Math.max(MIN_UPLOAD_READ_SIZE, Math.floor(partSize / READS_PER_PART))
+  );
+}
+
 export interface UploadOptions {
   /** Stored as `x-amz-meta-*` headers and returned by HeadObject/GetObject. */
   metadata?: Record<string, string>;
@@ -211,12 +251,12 @@ export interface StreamUpload {
  * Awaits `upload.done()`. When it rejects after a multipart upload was created, sends
  * AbortMultipartUpload for it before rethrowing the original error, unchanged.
  *
- * lib-storage aborts the multipart upload itself only when a part fails, the upload is aborted,
- * or the part count is wrong; not when CompleteMultipartUpload itself fails (a 412 from a lost
- * conditional-write race, or a 501 from a server that rejects `If-None-Match`). Without this,
- * every such failure leaves its uploaded parts behind, stored and billed until a lifecycle rule
- * removes them. When lib-storage has already aborted the upload, this second abort fails with
- * NoSuchUpload, which is expected and only logged at debug level.
+ * lib-storage aborts the multipart upload itself when a part fails, when the part count is wrong,
+ * and (since 3.1169.0) when CompleteMultipartUpload fails. It does not always do so when the
+ * caller stops the upload with `abort()`: `done()` rejects at once, and its own abort can come
+ * late or not at all. Without this abort, such an upload leaves its parts behind, stored and
+ * billed until a lifecycle rule removes them. When lib-storage has already aborted the upload,
+ * this second abort fails with NoSuchUpload, which is expected and only logged at debug level.
  */
 async function completeOrAbort(
   client: S3Client,
@@ -318,8 +358,8 @@ export async function uploadFile(
   options?: UploadOptions
 ): Promise<{ size: number; etag?: string }> {
   const stats = fs.statSync(sourcePath);
-  const fileStream = fs.createReadStream(sourcePath);
   const partSize = resolvePartSize(transfer);
+  const fileStream = fs.createReadStream(sourcePath, { highWaterMark: uploadReadSize(partSize) });
 
   const parallelUpload = new Upload({
     client,
